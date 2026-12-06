@@ -7,11 +7,12 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Any, Iterable
 
 from src.config import LOW_MATCH_MAX_SCORE, LOW_MATCH_MIN_SCORE
 from src.core.export import parse_match_score
-from .llm_client import ChatCompletionsClient
+from .llm_client import ChatCompletionsClient, InvalidModelJsonError
 
 SUPPORTED_PROFILE_SUFFIXES = {".txt", ".md", ".json", ".pdf"}
 
@@ -238,6 +239,30 @@ class ProfileStore:
         return data
 
 
+def _extract_fit_score(parsed: dict[str, Any]) -> float | None:
+    """Extract numeric 0-100 fit_score from common LLM output variants."""
+    for key in ("fit_score", "score", "match_score", "fit_percentage"):
+        raw = parsed.get(key)
+        if isinstance(raw, dict):
+            raw = raw.get("value") if raw.get("value") is not None else raw.get("score")
+        direct = parse_match_score(raw)
+        if direct is not None:
+            return direct
+        if isinstance(raw, str):
+            text = raw.strip()
+            range_match = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", text)
+            if range_match:
+                lo, hi = float(range_match.group(1)), float(range_match.group(2))
+                return (lo + hi) / 2.0
+            ratio_match = re.search(r"(\d+(?:\.\d+)?)\s*/\s*100\b", text)
+            if ratio_match:
+                return float(ratio_match.group(1))
+            num_match = re.search(r"\b(\d+(?:\.\d+)?)\s*%?", text)
+            if num_match:
+                return float(num_match.group(1))
+    return None
+
+
 class ProfileMatchExpert:
     """Evaluates curated jobs against confirmed profile using PhD/Industry criteria."""
 
@@ -259,67 +284,104 @@ class ProfileMatchExpert:
             "practical impact, seniority fit, required stack)."
         )
 
-        parsed, _ = self.llm_client.complete_json(
-            model=self.model,
-            expected_type=dict,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are Profile & Match Expert. Evaluate JD fit by core knowledge and specialization, "
-                        "NOT mere keywords or title. " + rubric_note + " "
-                        "Distinguish published_criteria from expert_assessment. "
-                        "Score 0-100 as fit score (NOT admission probability; 0-15 is lowest match). "
-                        "Decide shortlisted (boolean) with clear match_reason; do NOT use a fixed score cutoff. "
-                        "If JD lacks details, provide a provisional score and state missing_info and uncertainty. "
-                        "Return ONLY a single JSON object (no prose or bracketed notes): "
-                        "{fit_score, shortlisted, match_reason, uncertainty, missing_info, "
-                        "published_criteria, expert_assessment}."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "confirmed_profile": {
-                                "disciplines": confirmed_profile.get("disciplines", []),
-                                "core_knowledge": confirmed_profile.get("core_knowledge", []),
-                                "specializations": confirmed_profile.get("specializations", []),
-                                "strengths": confirmed_profile.get("strengths", []),
-                                "gaps": confirmed_profile.get("gaps", []),
-                                "verified_facts": confirmed_profile.get("verified_facts", {}),
-                            },
-                            "job": {
-                                "job_uid": job.get("job_uid"),
-                                "employer": job.get("employer"),
-                                "title": job.get("title"),
-                                "role_type": role_type,
-                                "professor_or_group": job.get("professor_or_group"),
-                                "posting_status": job.get("posting_status"),
-                                "description": job.get("description", ""),
-                            },
+        last_valid_dict: dict[str, Any] | None = None
+
+        def _validate_match(obj: Any) -> str | None:
+            nonlocal last_valid_dict
+            if not isinstance(obj, dict):
+                return "Matcher response must be a JSON object."
+            last_valid_dict = obj
+            if _extract_fit_score(obj) is None:
+                return (
+                    "fit_score must be a numeric value 0-100 (even for incomplete JDs, "
+                    "estimate a provisional score and state missing_info/uncertainty)."
+                )
+            return None
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are Profile & Match Expert. Evaluate JD fit by core knowledge and specialization, "
+                    "NOT mere keywords or title. " + rubric_note + " "
+                    "Distinguish published_criteria from expert_assessment. "
+                    "Score 0-100 as an integer or float fit_score (NOT admission probability; 0-15 is lowest match; NEVER return null). "
+                    "Decide shortlisted (boolean) with clear match_reason; do NOT use a fixed score cutoff. "
+                    "If JD lacks details, provide a numeric provisional fit_score (e.g. 0-15) and state missing_info and uncertainty. "
+                    "Return ONLY a single JSON object (no prose or bracketed notes): "
+                    "{fit_score, shortlisted, match_reason, uncertainty, missing_info, "
+                    "published_criteria, expert_assessment}."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "confirmed_profile": {
+                            "disciplines": confirmed_profile.get("disciplines", []),
+                            "core_knowledge": confirmed_profile.get("core_knowledge", []),
+                            "specializations": confirmed_profile.get("specializations", []),
+                            "strengths": confirmed_profile.get("strengths", []),
+                            "gaps": confirmed_profile.get("gaps", []),
+                            "verified_facts": confirmed_profile.get("verified_facts", {}),
                         },
-                        ensure_ascii=False,
-                    ),
-                },
-            ],
-        )
+                        "job": {
+                            "job_uid": job.get("job_uid"),
+                            "employer": job.get("employer"),
+                            "title": job.get("title"),
+                            "role_type": role_type,
+                            "professor_or_group": job.get("professor_or_group"),
+                            "posting_status": job.get("posting_status"),
+                            "description": job.get("description", ""),
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+
+        provisional_fallback = False
+        try:
+            parsed, _ = self.llm_client.complete_json(
+                model=self.model,
+                expected_type=dict,
+                validator=_validate_match,
+                messages=messages,
+            )
+        except InvalidModelJsonError:
+            if last_valid_dict is None:
+                raise
+            parsed = last_valid_dict
+            provisional_fallback = True
+
         if not isinstance(parsed, dict):
             raise ValueError("Matcher response must be a JSON object.")
 
-        parsed_score = parse_match_score(parsed.get("fit_score"))
+        parsed_score = _extract_fit_score(parsed)
         if parsed_score is None:
-            raise ValueError("Matcher must return numeric fit_score (0-100), even for incomplete JDs.")
+            parsed_score = 0.0
+            provisional_fallback = True
+
         score = max(0.0, min(100.0, parsed_score))
         if score.is_integer():
             score_val: int | float = int(score)
         else:
             score_val = round(score, 1)
 
-        shortlisted = bool(parsed.get("shortlisted"))
+        shortlisted = False if provisional_fallback else bool(parsed.get("shortlisted"))
         match_reason = str(
-            parsed.get("match_reason") or parsed.get("expert_assessment") or "Đã đánh giá theo profile."
+            parsed.get("match_reason")
+            or parsed.get("expert_assessment")
+            or "Thiếu thông tin JD để đối chiếu chi tiết; đánh giá tạm thời."
         ).strip()
+        uncertainty = str(parsed.get("uncertainty") or ("Rất cao" if provisional_fallback else "Thấp")).strip()
+        missing_info = str(parsed.get("missing_info") or "").strip()
+        if provisional_fallback and "thiếu thông tin" not in missing_info.casefold():
+            missing_info = (
+                f"{missing_info}; Thiếu dữ kiện định lượng từ JD để chấm điểm chính xác."
+                if missing_info
+                else "Thiếu dữ kiện định lượng từ JD để chấm điểm chính xác."
+            )
 
         if str(job.get("posting_status", "")).strip().casefold() == "đã đóng":
             shortlisted = False
@@ -332,8 +394,8 @@ class ProfileMatchExpert:
             "shortlisted": shortlisted,
             "in_low_match": LOW_MATCH_MIN_SCORE <= score <= LOW_MATCH_MAX_SCORE,
             "match_reason": match_reason,
-            "uncertainty": str(parsed.get("uncertainty") or "Thấp").strip(),
-            "missing_info": str(parsed.get("missing_info") or "").strip(),
+            "uncertainty": uncertainty,
+            "missing_info": missing_info,
             "published_criteria": str(parsed.get("published_criteria") or "").strip(),
             "expert_assessment": str(parsed.get("expert_assessment") or "").strip(),
         }

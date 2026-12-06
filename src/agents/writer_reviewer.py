@@ -51,6 +51,18 @@ def _check_policy_violations(profile: dict[str, Any], documents: dict[str, str])
     return violations
 
 
+def _as_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    text = str(value).strip()
+    return [text] if text else []
+
+
 def _sanitize_filename(name: str) -> str:
     clean = Path(name).name.strip()
     if not clean or clean in {".", ".."}:
@@ -232,10 +244,10 @@ class WriterReviewerRunner:
                 current_docs = {
                     _sanitize_filename(k): str(v) for k, v in raw_docs.items()
                 }
-            writer_missing = [str(x).strip() for x in (writer_payload.get("missing_user_facts") or []) if str(x).strip()]
+            writer_missing = _as_str_list(writer_payload.get("missing_user_facts"))
             writer_record = {
                 "language": str(writer_payload.get("language") or "English"),
-                "why_me_evidence": list(writer_payload.get("why_me_evidence") or []),
+                "why_me_evidence": _as_str_list(writer_payload.get("why_me_evidence")),
                 "rebuttal": str(writer_payload.get("rebuttal") or ""),
                 "missing_user_facts": writer_missing,
             }
@@ -296,10 +308,10 @@ class WriterReviewerRunner:
             if not isinstance(reviewer_payload, dict):
                 raise ValueError("Expert Reviewer response must be a JSON object.")
 
-            rev_missing = [str(x).strip() for x in (reviewer_payload.get("missing_user_facts") or []) if str(x).strip()]
-            critical_issues = [str(x).strip() for x in (reviewer_payload.get("critical_issues") or []) if str(x).strip()]
-            revision_requests = [str(x).strip() for x in (reviewer_payload.get("revision_requests") or []) if str(x).strip()]
-            remaining_limitations = [str(x).strip() for x in (reviewer_payload.get("remaining_limitations") or []) if str(x).strip()]
+            rev_missing = _as_str_list(reviewer_payload.get("missing_user_facts"))
+            critical_issues = _as_str_list(reviewer_payload.get("critical_issues"))
+            revision_requests = _as_str_list(reviewer_payload.get("revision_requests"))
+            remaining_limitations = _as_str_list(reviewer_payload.get("remaining_limitations"))
             approved = bool(reviewer_payload.get("approved"))
 
             last_review = {

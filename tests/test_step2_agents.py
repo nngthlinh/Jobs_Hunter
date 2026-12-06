@@ -152,6 +152,51 @@ class Step2ConfigAndClientTests(unittest.TestCase):
             bad_client.complete_json(model="claude-opus-5", messages=[{"role": "user", "content": "ping"}])
         self.assertIn("finish_reason='length'", str(ctx.exception))
 
+    def test_matcher_handles_null_and_range_fit_score_without_crashing(self):
+        from src.agents.matcher import ProfileMatchExpert
+
+        # 1. Model returns fit_score=null on attempt 1 -> retries via validator and returns 30-40% on attempt 2
+        attempts = {"n": 0}
+
+        def null_then_range(url, headers, payload, timeout, follow_redirects):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                body = {"fit_score": None, "shortlisted": False, "match_reason": "Incomplete JD"}
+            else:
+                body = {"fit_score": "30-40%", "shortlisted": False, "match_reason": "Partial fit"}
+            return 200, {
+                "model": payload["model"],
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(body)}, "finish_reason": "stop"}],
+                "usage": {},
+            }
+
+        c1 = ChatCompletionsClient(ApiConfig(), lambda: "k", transport=null_then_range, max_json_retries=2)
+        res1 = ProfileMatchExpert(c1, "claude-opus-5").evaluate_job(
+            {"job_uid": "j144a", "employer": "Lab", "title": "PhD", "role_type": "PhD", "description": ""},
+            {"confirmed_by_user": True},
+        )
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(res1["fit_score"], 35)
+
+        # 2. Model always returns fit_score=null -> graceful provisional fallback (no crash)
+        def always_null(url, headers, payload, timeout, follow_redirects):
+            body = {"fit_score": None, "shortlisted": True, "match_reason": "", "missing_info": "No JD text"}
+            return 200, {
+                "model": payload["model"],
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(body)}, "finish_reason": "stop"}],
+                "usage": {},
+            }
+
+        c2 = ChatCompletionsClient(ApiConfig(), lambda: "k", transport=always_null, max_json_retries=1)
+        res2 = ProfileMatchExpert(c2, "claude-opus-5").evaluate_job(
+            {"job_uid": "j144b", "employer": "Lab", "title": "PhD", "role_type": "PhD", "description": ""},
+            {"confirmed_by_user": True},
+        )
+        self.assertEqual(res2["fit_score"], 0)
+        self.assertFalse(res2["shortlisted"])
+        self.assertTrue(res2["in_low_match"])
+        self.assertEqual(res2["uncertainty"], "Rất cao")
+
     def test_timeout_retries_and_raises_llm_timeout_error(self):
         import time as _time
 

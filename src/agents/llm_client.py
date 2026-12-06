@@ -280,6 +280,7 @@ class ChatCompletionsClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         expected_type: type | None = None,
+        validator: Callable[[Any], str | None] | None = None,
     ) -> tuple[Any, CompletionResult]:
         attempt_messages = [dict(m) for m in messages]
         last_error_msg = ""
@@ -299,6 +300,10 @@ class ChatCompletionsClient:
                     raise InvalidModelJsonError(
                         f"Expected JSON {expected_type.__name__}, got {type(parsed).__name__}"
                     )
+                if validator is not None:
+                    validation_err = validator(parsed)
+                    if validation_err:
+                        raise InvalidModelJsonError(validation_err)
                 return parsed, result
             except (json.JSONDecodeError, InvalidModelJsonError) as exc:
                 last_error_msg = str(exc)
@@ -315,7 +320,7 @@ class ChatCompletionsClient:
                     {
                         "role": "user",
                         "content": (
-                            f"Your previous response was empty, invalid, or wrong type ({last_error_msg}). "
+                            f"Your previous response was invalid ({last_error_msg}). "
                             f"Respond with ONLY {schema_hint} matching the requested schema, "
                             "with no prose, bracketed notes, or markdown fences."
                         ),
