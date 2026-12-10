@@ -16,6 +16,9 @@ nộp. Không tự động nộp hồ sơ.
 
 ### Discovery / Source Scout
 
+- Gồm hai luồng chạy song song (Producer–Consumer) trong pha Discovery:
+  - **SourceFinder**: Tự động tìm kiếm website tuyển dụng của trường đại học, viện nghiên cứu và startup theo từng quốc gia bằng nguồn miễn phí không cần API key mới (ROR API cho đại học/viện nghiên cứu và DuckDuckGo HTML/Lite cho truy vấn PhD/startup), kiểm tra HTTP/khả năng trích xuất và lưu các nguồn hợp lệ vào `output/sources_seeds.json`.
+  - **DiscoveryScout**: Quét song song nhiều nguồn (`DEFAULT_EU_SEEDS` + `sources_seeds.json` + nguồn mới do `SourceFinder` đẩy vào) và tải song song các trang chi tiết để tăng tốc độ thu thập.
 - Tìm vị trí đang tuyển có thông tin cụ thể và nguồn đối chiếu.
 - Ghi vào Excel chung.
 - Ngày đầu: 500 vị trí; mỗi ngày sau: 200 vị trí mới.
@@ -109,6 +112,8 @@ Một file Excel dùng chung:
   chọn/loại, mức độ chưa chắc chắn và liên kết hồ sơ.
 - Shortlist: các vị trí expert chọn.
 - Low_Match: các vị trí được chấm 0–15%.
+- Sources: danh sách website nguồn (mặc định và do SourceFinder phát hiện),
+  quốc gia, loại nguồn, trạng thái HTTP/trích xuất và số vị trí lấy được.
 
 Shortlist và Low_Match được cập nhật từ All_Jobs, không phải
 các danh sách độc lập. Vị trí bị loại có thể nằm ngoài khoảng 0–15%.

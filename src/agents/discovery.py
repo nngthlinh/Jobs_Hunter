@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import hashlib
 import http.client
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import queue
 import re
+import threading
 from typing import Any, Callable, Iterable, Protocol, Sequence
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 import urllib.error
@@ -983,23 +986,36 @@ class HtmlPortalConnector:
                     self.last_stats["detail_links_found"] += len(detail_urls)
                     for detail_url in detail_urls:
                         visited_details.add(normalize_url(detail_url))
+
+                    llm_sem = threading.Semaphore(2)
+                    detail_lock = threading.Lock()
+
+                    def _fetch_one_detail(detail_url: str) -> list[dict[str, Any]]:
                         d_status, d_body, d_ctype = fetcher(detail_url)
-                        _record_http_status(self.last_stats, d_status)
+                        with detail_lock:
+                            _record_http_status(self.last_stats, d_status)
                         if not 200 <= d_status < 300 or not d_body:
-                            continue
+                            return []
                         ctype_low = (d_ctype or "").casefold()
                         if ctype_low and not any(tok in ctype_low for tok in ("html", "text", "xml", "xhtml")):
-                            continue
-                        self.last_stats["detail_pages_fetched"] += 1
+                            return []
+                        with detail_lock:
+                            self.last_stats["detail_pages_fetched"] += 1
                         d_html = d_body.decode("utf-8", errors="replace")
-                        extracted_detail = self._extract_from_html_page(
-                            d_html,
-                            detail_url,
-                            llm_client=llm_client,
-                            model=model,
-                        )
-                        detail_items_added += len(extracted_detail)
-                        results.extend(extracted_detail)
+                        with llm_sem:
+                            return self._extract_from_html_page(
+                                d_html,
+                                detail_url,
+                                llm_client=llm_client,
+                                model=model,
+                            )
+
+                    if detail_urls:
+                        worker_count = min(6, len(detail_urls))
+                        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                            for extracted_detail in pool.map(_fetch_one_detail, detail_urls):
+                                detail_items_added += len(extracted_detail)
+                                results.extend(extracted_detail)
                     if not detail_urls and not page_items and llm_client is not None and model:
                         fallback_items = self._extract_from_html_page(
                             html,
@@ -1069,6 +1085,8 @@ class DiscoveryScout:
         initial_candidates: Sequence[dict[str, Any]] = (),
         initial_sources_checked: Sequence[dict[str, Any]] = (),
         on_source_complete: Callable[[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]], None] | None = None,
+        max_workers: int = 4,
+        extra_connectors_queue: queue.Queue[SourceConnector | None] | None = None,
     ) -> DiscoveryResult:
         target = first_day_target if is_first_run else daily_target
         known_set = set(known_fingerprints)
@@ -1093,75 +1111,108 @@ class DiscoveryScout:
             for reason_key, cnt in (prior.get("unverified_reasons") or {}).items():
                 unverified_reasons[reason_key] = unverified_reasons.get(reason_key, 0) + int(cnt or 0)
 
-        for connector in self.connectors:
-            if len(candidates) >= target:
-                break
-            if connector.seed.source_id in completed:
-                continue
+        state_lock = threading.Lock()
+        seen_source_ids: set[str] = {c.seed.source_id for c in self.connectors if c.seed.source_id in completed}
+
+        def _run_one_connector(connector: SourceConnector) -> None:
+            nonlocal duplicates_skipped, unverified_skipped, listing_pages_rejected
+            with state_lock:
+                if len(candidates) >= target or connector.seed.source_id in seen_source_ids:
+                    return
+                seen_source_ids.add(connector.seed.source_id)
+
             fetched = connector.fetch_postings(
                 fetcher=self.fetcher,
                 llm_client=self.llm_client,
                 model=self.model,
             )
             stats = dict(getattr(connector, "last_stats", {}) or {})
-            added_from_source = 0
-            dups_from_source = 0
-            unverified_from_source = 0
-            source_unverified_reasons: dict[str, int] = {}
-            rejected_from_source = int(stats.get("listing_pages_rejected", 0) or 0)
-            for item in fetched:
+
+            with state_lock:
+                added_from_source = 0
+                dups_from_source = 0
+                unverified_from_source = 0
+                source_unverified_reasons: dict[str, int] = {}
+                rejected_from_source = int(stats.get("listing_pages_rejected", 0) or 0)
+                for item in fetched:
+                    if len(candidates) >= target:
+                        break
+                    missing = _missing_verifiable_fields(item)
+                    if missing:
+                        unverified_skipped += 1
+                        unverified_from_source += 1
+                        for reason_key in missing:
+                            source_unverified_reasons[reason_key] = source_unverified_reasons.get(reason_key, 0) + 1
+                            unverified_reasons[reason_key] = unverified_reasons.get(reason_key, 0) + 1
+                        continue
+                    if item.get("extraction_method") == "html_h1" and is_listing_like_url(
+                        str(item.get("source_url") or ""), seed_url=connector.seed.url
+                    ):
+                        # Defensive guard: a listing/search page is never a single posting.
+                        rejected_from_source += 1
+                        continue
+                    fp = _raw_identity_key(item)
+                    alt = alt_identity_key(item)
+                    # In-run soft variants pass to Curator for audit-logged dedup; cross-run alt keys skip here.
+                    if fp in seen or (alt and alt in known_set):
+                        duplicates_skipped += 1
+                        dups_from_source += 1
+                        continue
+                    seen.add(fp)
+                    record = dict(item)
+                    record["discovery_fingerprint"] = fp
+                    if alt:
+                        record["discovery_alt_key"] = alt
+                    candidates.append(record)
+                    added_from_source += 1
+                listing_pages_rejected += rejected_from_source
+                source_summary = {
+                    "source_id": connector.seed.source_id,
+                    "name": connector.seed.name,
+                    "url": connector.seed.url,
+                    "country": connector.seed.country,
+                    "region": connector.seed.region,
+                    "role_scope": connector.seed.role_scope,
+                    "connector_type": connector.seed.connector_type,
+                    "fetched": len(fetched),
+                    "accepted_new": added_from_source,
+                    "duplicates_skipped": dups_from_source,
+                    "unverified_skipped": unverified_from_source,
+                    "unverified_reasons": source_unverified_reasons,
+                    "listing_pages_rejected": rejected_from_source,
+                    "pages_visited": int(stats.get("pages_visited", 0) or 0),
+                    "pages_succeeded": int(stats.get("pages_succeeded", 0) or 0),
+                    "http_status_counts": dict(stats.get("http_status_counts") or {}),
+                    "detail_links_found": int(stats.get("detail_links_found", 0) or 0),
+                    "detail_pages_fetched": int(stats.get("detail_pages_fetched", 0) or 0),
+                    "llm_extraction_errors": int(stats.get("llm_extraction_errors", 0) or 0),
+                    "pagination_next_used": int(stats.get("pagination_next_used", 0) or 0),
+                }
+                sources_checked.append(source_summary)
+                if on_source_complete is not None:
+                    on_source_complete(source_summary, list(candidates), list(sources_checked))
+
+        workers = max(1, int(max_workers))
+        pending_connectors = [c for c in self.connectors if c.seed.source_id not in completed]
+        if workers == 1 and extra_connectors_queue is None:
+            for connector in pending_connectors:
                 if len(candidates) >= target:
                     break
-                missing = _missing_verifiable_fields(item)
-                if missing:
-                    unverified_skipped += 1
-                    unverified_from_source += 1
-                    for reason_key in missing:
-                        source_unverified_reasons[reason_key] = source_unverified_reasons.get(reason_key, 0) + 1
-                        unverified_reasons[reason_key] = unverified_reasons.get(reason_key, 0) + 1
-                    continue
-                if item.get("extraction_method") == "html_h1" and is_listing_like_url(
-                    str(item.get("source_url") or ""), seed_url=connector.seed.url
-                ):
-                    # Defensive guard: a listing/search page is never a single posting.
-                    rejected_from_source += 1
-                    continue
-                fp = _raw_identity_key(item)
-                alt = alt_identity_key(item)
-                # In-run soft variants pass to Curator for audit-logged dedup; cross-run alt keys skip here.
-                if fp in seen or (alt and alt in known_set):
-                    duplicates_skipped += 1
-                    dups_from_source += 1
-                    continue
-                seen.add(fp)
-                record = dict(item)
-                record["discovery_fingerprint"] = fp
-                if alt:
-                    record["discovery_alt_key"] = alt
-                candidates.append(record)
-                added_from_source += 1
-            listing_pages_rejected += rejected_from_source
-            source_summary = {
-                "source_id": connector.seed.source_id,
-                "url": connector.seed.url,
-                "connector_type": connector.seed.connector_type,
-                "fetched": len(fetched),
-                "accepted_new": added_from_source,
-                "duplicates_skipped": dups_from_source,
-                "unverified_skipped": unverified_from_source,
-                "unverified_reasons": source_unverified_reasons,
-                "listing_pages_rejected": rejected_from_source,
-                "pages_visited": int(stats.get("pages_visited", 0) or 0),
-                "pages_succeeded": int(stats.get("pages_succeeded", 0) or 0),
-                "http_status_counts": dict(stats.get("http_status_counts") or {}),
-                "detail_links_found": int(stats.get("detail_links_found", 0) or 0),
-                "detail_pages_fetched": int(stats.get("detail_pages_fetched", 0) or 0),
-                "llm_extraction_errors": int(stats.get("llm_extraction_errors", 0) or 0),
-                "pagination_next_used": int(stats.get("pagination_next_used", 0) or 0),
-            }
-            sources_checked.append(source_summary)
-            if on_source_complete is not None:
-                on_source_complete(source_summary, list(candidates), list(sources_checked))
+                _run_one_connector(connector)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_run_one_connector, c) for c in pending_connectors]
+                if extra_connectors_queue is not None:
+                    while True:
+                        item = extra_connectors_queue.get()
+                        if item is None:
+                            break
+                        with state_lock:
+                            if len(candidates) >= target:
+                                continue
+                        futures.append(pool.submit(_run_one_connector, item))
+                for fut in as_completed(futures):
+                    fut.result()
 
         new_count = len(candidates)
         shortfall = max(0, target - new_count)

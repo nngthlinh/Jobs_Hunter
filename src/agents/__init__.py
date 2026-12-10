@@ -19,6 +19,7 @@ from .matcher import (
     compute_profile_digest,
 )
 from .pipeline import JobHunterPipeline
+from .source_finder import SourceDiscoveryReport, SourceFinder, save_discovered_seeds
 from .writer_reviewer import WriterReviewerRunner
 
 __all__ = [
@@ -38,9 +39,12 @@ __all__ = [
     "ProfileStore",
     "RedirectBlockedError",
     "RssFeedConnector",
+    "SourceDiscoveryReport",
+    "SourceFinder",
     "SourceSeed",
     "WriterReviewerRunner",
     "compute_profile_digest",
     "load_source_seeds",
     "resolve_seeds_file",
+    "save_discovered_seeds",
 ]

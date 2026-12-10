@@ -20,6 +20,7 @@ from src.config import (
     SHEET_ALL_JOBS,
     SHEET_LOW_MATCH,
     SHEET_SHORTLIST,
+    SHEET_SOURCES,
 )
 from .evidence import digest
 from .feedback import DECISIONS, FIELDS, STATUSES, merge_feedback, read_feedback
@@ -87,6 +88,21 @@ LOW_MATCH_HEADERS = [
     'Trạng thái tuyển',
     'Link nguồn',
     'Mở dòng All_Jobs',
+]
+
+SOURCES_HEADERS = [
+    'Source ID',
+    'Tên nguồn',
+    'Quốc gia / Khu vực',
+    'Loại nguồn',
+    'Phạm vi',
+    'URL',
+    'Trạng thái',
+    'Vị trí lấy được',
+    'Vị trí mới',
+    'Trang đã quét',
+    'HTTP Status',
+    'Ghi chú',
 ]
 
 USER_HEADER_TO_FIELD = {
@@ -330,6 +346,7 @@ def write_or_refresh_workbook(
     feedback_patch=None,
     expected_revision=None,
     run_summary=None,
+    sources=None,
     workbook_name=DEFAULT_WORKBOOK_FILENAME,
 ):
     """Create or atomically refresh Job_Review.xlsx with All_Jobs, Shortlist, Low_Match."""
@@ -346,6 +363,7 @@ def write_or_refresh_workbook(
             feedback_patch=feedback_patch,
             expected_revision=expected_revision,
             run_summary=run_summary,
+            sources=sources,
             workbook_name=workbook_name,
         )
     finally:
@@ -360,6 +378,7 @@ def _write_or_refresh(
     feedback_patch=None,
     expected_revision=None,
     run_summary=None,
+    sources=None,
     workbook_name=DEFAULT_WORKBOOK_FILENAME,
 ):
     path = output_dir / workbook_name
@@ -471,6 +490,43 @@ def _write_or_refresh(
         low_ws.cell(ri, ref_col_low).font = Font(color='0563C1', underline='single')
     low_ws.protection.sheet = True
     low_ws.protection.autoFilter = False
+
+    if sources is not None:
+        source_rows = [SOURCES_HEADERS]
+        for src in sources:
+            http_counts = src.get('http_status_counts') or {}
+            http_summary = (
+                ', '.join(f'{k}:{v}' for k, v in sorted(http_counts.items()))
+                if isinstance(http_counts, dict) and http_counts
+                else str(src.get('http_status') or '')
+            )
+            status_val = str(src.get('status') or '').strip()
+            if not status_val:
+                if int(src.get('fetched', 0) or 0) > 0:
+                    status_val = 'active'
+                elif isinstance(http_counts, dict) and any(str(k) in {'401', '403', '429'} for k in http_counts):
+                    status_val = 'blocked'
+                else:
+                    status_val = 'checked'
+            source_rows.append([
+                src.get('source_id', ''),
+                src.get('name', '') or src.get('source_id', ''),
+                src.get('country', '') or src.get('region', ''),
+                src.get('connector_type', ''),
+                src.get('role_scope', ''),
+                src.get('url', ''),
+                status_val,
+                src.get('fetched', 0),
+                src.get('accepted_new', 0),
+                src.get('pages_visited', 0),
+                http_summary,
+                src.get('reason', ''),
+            ])
+        src_ws = _replace_sheet(wb, SHEET_SOURCES, source_rows)
+        _style_sheet(src_ws, widths={1: 24, 2: 32, 3: 20, 4: 12, 5: 18, 6: 46, 7: 14, 11: 18, 12: 28})
+        _apply_url_links(src_ws, (SOURCES_HEADERS.index('URL') + 1,))
+        src_ws.protection.sheet = True
+        src_ws.protection.autoFilter = False
 
     revision = hashlib.sha256(json_text(ledger['records']).encode('utf-8')).hexdigest()
     ledger['revision'] = revision

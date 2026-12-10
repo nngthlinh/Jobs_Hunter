@@ -34,6 +34,7 @@ DEFAULT_WORKBOOK_FILENAME = "Job_Review.xlsx"
 SHEET_ALL_JOBS = "All_Jobs"
 SHEET_SHORTLIST = "Shortlist"
 SHEET_LOW_MATCH = "Low_Match"
+SHEET_SOURCES = "Sources"
 WORKBOOK_SHEETS = (SHEET_ALL_JOBS, SHEET_SHORTLIST, SHEET_LOW_MATCH)
 
 # --- Local & Colab Drive paths (SPEC.md Sections 5 & 7) ---

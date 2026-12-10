@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
+import queue
 import sys
 from typing import Any, Callable, Sequence
 import uuid
@@ -18,9 +20,16 @@ from .checkpoint import (
     _atomic_write_json,
 )
 from .curator import OpportunityCurator
-from .discovery import DiscoveryScout, HttpFetcher, SourceConnector, resolve_seeds_file
+from .discovery import (
+    DiscoveryScout,
+    HttpFetcher,
+    SourceConnector,
+    build_connector,
+    resolve_seeds_file,
+)
 from .llm_client import ChatCompletionsClient, TransportFn
 from .matcher import ProfileMatchExpert, ProfileStore
+from .source_finder import SourceFinder
 from .writer_reviewer import WriterReviewerRunner
 
 
@@ -48,6 +57,8 @@ class JobHunterPipeline:
         http_fetcher: HttpFetcher | None = None,
         connectors: Sequence[SourceConnector] | None = None,
         seeds_file: str | Path | None = None,
+        source_finder: SourceFinder | None = None,
+        enable_source_finder: bool | None = None,
     ):
         self.config = config or load_config()
         self.output_dir = Path(output_dir)
@@ -73,12 +84,20 @@ class JobHunterPipeline:
             gated_key_provider,
             transport=transport,
         )
+        self.seeds_path = Path(seeds_file) if seeds_file is not None else (self.output_dir / "sources_seeds.json")
         self.scout = DiscoveryScout(
             connectors=connectors,
             fetcher=http_fetcher,
             llm_client=self.llm_client,
             model=self.config.models.for_role("discovery"),
             seeds_file=seeds_file or resolve_seeds_file(self.output_dir),
+        )
+        if enable_source_finder is None:
+            self._use_source_finder = (connectors is None) or (source_finder is not None)
+        else:
+            self._use_source_finder = bool(enable_source_finder)
+        self.source_finder = source_finder if source_finder is not None else (
+            SourceFinder(fetcher=self.scout.fetcher) if self._use_source_finder else None
         )
         self.curator = OpportunityCurator(
             llm_client=self.llm_client,
@@ -198,7 +217,7 @@ class JobHunterPipeline:
                     self._sync_usage(state)
                     self.checkpoint_mgr.save(state)
                     _safe_print(
-                        f"  [Discovery {len(checked_so_far)}/{total_sources}] "
+                        f"  [Discovery {len(checked_so_far)}/{len(self.scout.connectors)}] "
                         f"{source_summary['source_id']}: fetched={source_summary['fetched']}, "
                         f"accepted_new={source_summary['accepted_new']}, "
                         f"pages={source_summary.get('pages_visited', 0)}, "
@@ -206,17 +225,59 @@ class JobHunterPipeline:
                         f"(tổng={len(candidates_so_far)})"
                     )
 
-                disc = self.scout.run(
-                    is_first_run=state["is_first_run"],
-                    known_fingerprints=history.get("seen_fingerprints", []),
-                    first_day_target=self.config.limits.first_day_target_jobs,
-                    daily_target=self.config.limits.daily_new_target_jobs,
-                    completed_source_ids=completed_sources,
-                    initial_candidates=initial_candidates,
-                    initial_sources_checked=initial_sources_checked,
-                    on_source_complete=on_source_done,
-                )
+                finder_rejected: list[dict[str, Any]] = []
+                if self._use_source_finder and self.source_finder is not None:
+                    stream_queue: queue.Queue[SourceConnector | None] = queue.Queue()
+                    existing_urls = [c.seed.url for c in self.scout.connectors]
+
+                    def _run_finder() -> None:
+                        try:
+                            report = self.source_finder.discover_sources(
+                                existing_urls=existing_urls,
+                                seeds_file=self.seeds_path,
+                                on_seed_found=lambda seed, _rec: stream_queue.put(build_connector(seed)),
+                            )
+                            finder_rejected.extend(
+                                r for r in report.source_records if r.get("status") == "rejected"
+                            )
+                            _safe_print(
+                                f"  [SourceFinder] Tìm thấy {len(report.discovered_seeds)} nguồn mới "
+                                f"(đã kiểm tra {report.candidates_probed} ứng viên)."
+                            )
+                        except Exception as exc:
+                            _safe_print(f"  [SourceFinder] Cảnh báo lỗi tìm nguồn: {type(exc).__name__}")
+                        finally:
+                            stream_queue.put(None)
+
+                    with ThreadPoolExecutor(max_workers=1) as finder_pool:
+                        finder_future = finder_pool.submit(_run_finder)
+                        disc = self.scout.run(
+                            is_first_run=state["is_first_run"],
+                            known_fingerprints=history.get("seen_fingerprints", []),
+                            first_day_target=self.config.limits.first_day_target_jobs,
+                            daily_target=self.config.limits.daily_new_target_jobs,
+                            completed_source_ids=completed_sources,
+                            initial_candidates=initial_candidates,
+                            initial_sources_checked=initial_sources_checked,
+                            on_source_complete=on_source_done,
+                            max_workers=4,
+                            extra_connectors_queue=stream_queue,
+                        )
+                        finder_future.result()
+                else:
+                    disc = self.scout.run(
+                        is_first_run=state["is_first_run"],
+                        known_fingerprints=history.get("seen_fingerprints", []),
+                        first_day_target=self.config.limits.first_day_target_jobs,
+                        daily_target=self.config.limits.daily_new_target_jobs,
+                        completed_source_ids=completed_sources,
+                        initial_candidates=initial_candidates,
+                        initial_sources_checked=initial_sources_checked,
+                        on_source_complete=on_source_done,
+                        max_workers=4,
+                    )
                 state["discovered_candidates"] = disc.candidates
+                state["discovery_sources_checked"] = disc.sources_checked + finder_rejected
                 state["discovery_summary"] = {
                     "target_count": disc.target_count,
                     "new_verified_count": disc.new_verified_count,
@@ -351,6 +412,7 @@ class JobHunterPipeline:
                     "usage_totals": dict(state["usage_totals"]),
                     "discovery_summary": state["discovery_summary"],
                 },
+                sources=state.get("discovery_sources_checked", []),
                 workbook_name=self.config.paths.workbook_filename,
             )
             self._save_jobs_catalog(combined_jobs)
