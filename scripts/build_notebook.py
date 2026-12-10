@@ -208,7 +208,7 @@ Notebook này được sinh tự động bởi `scripts/build_notebook.py` (khô
 
 Luồng vận hành theo `SPEC.md`:
 1. Kiểm tra hash bundle & cài `requirements.txt`
-2. Mount Google Drive, xác nhận Approval Gate & đọc Secret `TEAMSOCLO_API_KEY`
+2. Mount Google Drive, chọn FCC NVIDIA/OpenRouter, duyệt Secret và kiểm tra JSON
 3. Tổng hợp Profile từ `/content/drive/MyDrive/AI_Agents(2)/Profile` & xác nhận `confirm_profile()`
 4. Chạy hoặc resume `JobHunterPipeline` (lưu kết quả/checkpoint/Excel tại `/content/drive/MyDrive/AI_Agents(2)/output`)"""
 
@@ -293,59 +293,50 @@ if str(RUNTIME_DIR) not in sys.path:
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-r", str(RUNTIME_DIR / "requirements.txt")])
 print("Verified bundle OK:", EXPECTED_CODE_FINGERPRINT[:12], "| Runtime:", RUNTIME_DIR)'''
 
-    cell2_md = """## Bước 2 — Mount Drive, Approval Gate & đọc `TEAMSOCLO_API_KEY`
-Tuân thủ ranh giới `SPEC.md`: chỉ đọc `TEAMSOCLO_API_KEY` từ Colab Secrets sau khi có xác nhận ở Approval Gate."""
+    cell2_md = """## Bước 2 — FCC trong cùng runtime, Approval Gate & kiểm tra JSON
+Chỉ cần key của provider được chọn: `NVIDIA_NIM_API_KEY` hoặc `OPENROUTER_API_KEY`.
+Bật Notebook access trong Colab Secrets. Không cần chạy notebook FCC riêng.
+Mặc định NVIDIA theo cấu hình FCC bạn đã thử thành công; có thể chọn OpenRouter rõ ràng.
+Cell này cài FCC, đọc Secret và gọi một request JSON thật SAU khi bạn gõ APPROVE.
+Nếu kiểm tra thất bại, dừng trước khi đọc Profile; không tự chuyển provider/model.
+Đổi key: chạy lại cell để khởi động lại server do cell này tạo. Nếu có server cũ từ
+notebook khác trên cổng 8082, khởi động lại phiên Colab rồi chạy notebook chính từ đầu.
+Lần đầu mục tiêu 500 vị trí; các lần sau 200 vị trí mới. Đổi API không xoá lịch sử/resume.
+500 vị trí không đồng nghĩa 500 API calls; xử lý hồ sơ có thể cần nhiều calls hơn."""
 
-    cell2_code = '''# Cell 2: Mount Google Drive, record approval gate, bind TEAMSOCLO_API_KEY lazily
+    cell2_code = '''# Cell 2: Explicit FCC provider, approval, then synthetic live preflight
 from pathlib import Path
+from google.colab import drive, userdata
 from src.config import load_config
-from src.agents import JobHunterPipeline
+from src.agents.fcc_runtime import prepare_fcc_pipeline, SUGGESTED_MODELS
 
-try:
-    from google.colab import drive, userdata  # type: ignore
-    drive.mount("/content/drive")
-    IN_COLAB = True
-except ImportError:
-    userdata = None
-    IN_COLAB = False
-
+# Clear a previous pipeline before any setup operation can fail.
+pipeline = None
+drive.mount("/content/drive")
+FCC_PROVIDER = "nvidia"  # Change explicitly to "openrouter" if desired.
+FCC_MODEL = SUGGESTED_MODELS[FCC_PROVIDER]  # Or enter a verified FCC model ID.
 config = load_config()
 PROFILE_DIR = Path(config.paths.colab_profile_dir)
 OUTPUT_DIR = Path(config.paths.colab_output_dir)
-
-print("Profile dir:", PROFILE_DIR)
-print("Output dir :", OUTPUT_DIR)
-print("API endpoint:", config.api.chat_completions_url)
-print("Default model:", config.models.default_model)
-
-approval_input = input("Gõ APPROVE để xác nhận chạy live API & đọc TEAMSOCLO_API_KEY: ").strip()
-if approval_input != "APPROVE":
-    raise RuntimeError("Chưa duyệt chạy live tại Approval Gate.")
-
-def read_teamsoclo_secret() -> str:
-    if userdata is not None:
-        token = userdata.get(config.api.secret_name)
-    else:
-        import os
-        token = os.environ.get(config.api.secret_name, "")
-    if not token:
-        raise ValueError(f"Thiếu Secret {config.api.secret_name} trên Colab.")
-    return token
-
-pipeline = JobHunterPipeline(
-    config=config,
-    output_dir=OUTPUT_DIR,
-    profile_dir=PROFILE_DIR,
-    api_key_provider=read_teamsoclo_secret,
+print("FCC provider:", FCC_PROVIDER, "| Model:", FCC_MODEL)
+print("Output dir:", OUTPUT_DIR)
+approval_input = input("Gõ APPROVE để cài FCC, đọc Secret đã chọn và chạy API thật: ").strip()
+pipeline, fcc_report = prepare_fcc_pipeline(
+    config, provider=FCC_PROVIDER, model=FCC_MODEL,
+    approval=approval_input, secret_reader=userdata.get,
 )
-pipeline.approval_gate.record_approval(run_id="*", approved=True, note="User approved in Colab Cell 2")
-print("Approval Gate đã ghi nhận. Pipeline sẵn sàng.")'''
+config = pipeline.config
+print(fcc_report)
+print("FCC JSON preflight OK. Tiếp tục bước xác nhận Profile.")'''
 
     cell3_md = """## Bước 3 — Tổng hợp Profile & xác nhận `confirm_profile()`
 Chuyên gia đọc `/content/drive/MyDrive/AI_Agents(2)/Profile`, tổng hợp ngành, kiến thức cốt lõi, chuyên ngành, điểm mạnh và khoảng trống để bạn xác nhận trước lượt tìm đầu."""
 
     cell3_code = '''# Cell 3: Synthesize Profile & require explicit user confirmation
 import json
+
+if pipeline is None:
+    raise RuntimeError("Chạy thành công bước FCC và JSON preflight trước.")
 
 profile_summary = pipeline.synthesize_profile_for_confirmation(approval_run_id="*")
 print("=== TỔNG HỢP PROFILE ===")

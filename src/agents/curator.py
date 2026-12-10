@@ -9,6 +9,7 @@ import re
 from typing import Any, Iterable
 
 from .llm_client import ChatCompletionsClient
+from src.core.url_rules import alt_identity_key
 
 CLOSED_TOKENS = (
     "đã đóng",
@@ -25,6 +26,12 @@ CLOSED_TOKENS = (
 
 def _norm(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
+
+
+# "Open until the position is filled" means OPEN; strip it before matching closed tokens.
+_OPEN_UNTIL_FILLED = re.compile(
+    r"until\s+(?:the\s+)?(?:position|vacancy|role|post|job|place)?\s*(?:is|has\s+been|are|have\s+been)?\s*filled"
+)
 
 
 def _extract_iso_date(raw: str) -> date | None:
@@ -60,7 +67,8 @@ def determine_posting_status(item: dict[str, Any], today: date) -> str:
     """Keep expired/closed postings with explicit status 'đã đóng'."""
     raw_status = _norm(item.get("posting_status") or item.get("current_availability"))
     desc = _norm(item.get("description"))
-    if any(tok in raw_status for tok in CLOSED_TOKENS) or any(
+    status_for_tokens = _OPEN_UNTIL_FILLED.sub(" ", raw_status)
+    if any(tok in status_for_tokens for tok in CLOSED_TOKENS) or any(
         tok in desc for tok in ("position has been filled", "no longer accepting applications", "vacancy closed")
     ):
         return "đã đóng"
@@ -102,9 +110,13 @@ class OpportunityCurator:
     ) -> CuratorOutput:
         ref_date = today or date.today()
         seen_by_fp: dict[str, str] = {}
+        seen_by_alt: dict[str, str] = {}
         for prev in existing_jobs:
             prev_uid, prev_fp = compute_job_identity(prev)
             seen_by_fp[prev_fp] = str(prev.get("job_uid") or prev_uid)
+            prev_alt = alt_identity_key(prev)
+            if prev_alt:
+                seen_by_alt.setdefault(prev_alt, str(prev.get("job_uid") or prev_uid))
 
         curated: list[dict[str, Any]] = []
         duplicates: list[dict[str, Any]] = []
@@ -112,6 +124,7 @@ class OpportunityCurator:
 
         for item in candidates:
             job_uid, fp = compute_job_identity(item)
+            alt = alt_identity_key(item)
             if fp in seen_by_fp:
                 duplicates.append({
                     "duplicate_of": seen_by_fp[fp],
@@ -121,8 +134,22 @@ class OpportunityCurator:
                     "reason": "exact match on employer, title, professor/group, team, JD, and apply route",
                 })
                 continue
+            if alt and alt in seen_by_alt:
+                duplicates.append({
+                    "duplicate_of": seen_by_alt[alt],
+                    "title": item.get("title", ""),
+                    "employer": item.get("employer") or item.get("organization") or "",
+                    "source_url": item.get("source_url", ""),
+                    "reason": (
+                        "same posting URL (normalized), normalized title, professor/group and team; "
+                        "only URL variant or description wording differs"
+                    ),
+                })
+                continue
 
             seen_by_fp[fp] = job_uid
+            if alt:
+                seen_by_alt[alt] = job_uid
             status = determine_posting_status(item, ref_date)
             if status == "đã đóng":
                 closed_count += 1
@@ -152,6 +179,7 @@ class OpportunityCurator:
                     item.get("application_url") or item.get("canonical_apply_url") or item.get("source_url") or ""
                 ).strip(),
                 "checked_date": str(item.get("checked_date") or ref_date.isoformat()),
+                "alt_identity_key": alt or "",
             })
 
         return CuratorOutput(jobs=curated, duplicates=duplicates, closed_count=closed_count)

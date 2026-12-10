@@ -2,9 +2,9 @@
   "schema_version": "bundle.v1",
   "bundle_filename": "ai_job_hunter_bundle.zip",
   "notebook_filename": "AI_Job_Hunter_Colab_Agent.ipynb",
-  "bundle_sha256": "dca05babf44178c47bcc2988b98e1de7caa053bd5c6b9417375db2de65bf8fec",
-  "code_fingerprint": "b35a43d33f726c40bb59782e485bce7cfacb2a5061063f8d2b50858df7129b93",
-  "file_count": 34,
+  "bundle_sha256": "6f4f16b276b21609a4a54a4ef0878285a0363e32953fbb893b7410a80edb0f15",
+  "code_fingerprint": "57fe5d7338137010d49f65b3537f79c44feb4e30f729110eedfcbbc560625812",
+  "file_count": 36,
   "files": {
     "dashboard/agent.css": "9d2a7505cf4787c5a28aade39d14b4bdcd976262d2782e809c35ac001d86dc2c",
     "dashboard/agent.js": "11c21c1238c07e3a5bca62e4946253fafdc2e340b5e0cb378de2208cb0c04852",
@@ -20,11 +20,12 @@
     "src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "src/agents/__init__.py": "6456807611e84c5bcfdd5bbb6354f1a5ae990e1d870dbe56174930e7eeafe41f",
     "src/agents/checkpoint.py": "52052666c29821ba986b869b6cfced4de8466d8ab5de52f085c5c3ad17897590",
-    "src/agents/curator.py": "0570f164389b72f58200253be483242bd64c58d8e56d47a98275f6027541a049",
-    "src/agents/discovery.py": "2e33524a3cd5f0d208fc456107da3f6b1110c0f6a11f6553a3c3d7ce8d9ee9e2",
+    "src/agents/curator.py": "915a13f9c79a01b44feb8f05f9a68c5f3b370b6c56970581cc988b38cd02987c",
+    "src/agents/discovery.py": "c9a95aad28820bb8753913dc23f9a20526fadfb1595f095b902a021975e3ac7e",
+    "src/agents/fcc_runtime.py": "54b4801c49ccfa7688ee82c53b19cc7e2d5d352d10c51604a453ebc753ffbae7",
     "src/agents/llm_client.py": "326701b1ae42550701058d7f35dd7c878ae2a9b5c40bba741634303f1a9aacd7",
     "src/agents/matcher.py": "9dc8a095309b826150dbadc144228e813e1776cc5075fb3288a51843d4844b60",
-    "src/agents/pipeline.py": "8b7e20d7a5a980c2db75d2da53b2bec90d7b1f8f398981279c6390c7b4df0e91",
+    "src/agents/pipeline.py": "55eda552ca599b3c5c26c7eb7b510e7b0d02fe64de1af84011019e30faccb51d",
     "src/agents/writer_reviewer.py": "32b960f2bc9c5b25c5dd644a4f4ddc7d4f1c5cc210a2891f5f966518d0bd9b3d",
     "src/config.py": "9c25a69fafea7e499828f6ad50d3d63d2ee6c3231c710761ff498bcf96c35801",
     "src/core/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -36,9 +37,10 @@
     "src/core/evidence.py": "f37bbdbdf4e9ed3f52dcae243780fe0cc550508e341e1a649c31eaf67b08523b",
     "src/core/export.py": "fcb51f9e2fd12a69a048cd3b95ac912aa1904c7f15f5ebbb24e94a7016b90044",
     "src/core/feedback.py": "48f0a90d33ef6112a6cba129fcd7f17f488bae772e76f6ae7eb8b2bc33eacfd5",
-    "src/core/posting_extraction.py": "bf7680cf851b37039f6de93001f4300491022037e9a9cc1712dde879ac240a29",
+    "src/core/posting_extraction.py": "bd0b91ac4acabb14d575b0468d8b47706fb71cd285b678599734defef578a4bc",
     "src/core/private_data.py": "a07c2af3d11e1e97f9ee459928eb20c794c2542917a169d2d4424d4ba461b109",
     "src/core/profile_usage_policy.py": "05ac729c104466308754f0903c7d51f836278247f9bee224c9509fa640f944ad",
-    "src/core/source_registry.py": "799f848a09b6cc17b6db11effd1b788b93d70649c03428fa31ddddcb9bc4f3ce"
+    "src/core/source_registry.py": "799f848a09b6cc17b6db11effd1b788b93d70649c03428fa31ddddcb9bc4f3ce",
+    "src/core/url_rules.py": "2700a4128fddbd21b44b0134caa67c4f63599be7bfb03ec922ce40af2bd44a39"
   }
 }

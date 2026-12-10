@@ -24,21 +24,40 @@ class _Scripts(HTMLParser):
 
 
 class _Headings(HTMLParser):
+    """Collect <h1>/<title> and readable body text, skipping script/style/noscript/svg/template.
+
+    Skipping these tags prevents CSS and framework payloads (e.g. Nuxt SSR JSON that
+    embeds many other postings) from leaking into the description and from
+    accidentally satisfying the apply-signal check.
+    """
+
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+
     def __init__(self):
         super().__init__()
         self.active = None
+        self.skip_depth = 0
         self.values = {"h1": [], "title": []}
         self.text = []
 
     def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
         if tag in self.values:
             self.active = tag
 
     def handle_endtag(self, tag):
+        if tag in self.SKIP_TAGS:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
         if tag == self.active:
             self.active = None
 
     def handle_data(self, data):
+        if self.skip_depth > 0:
+            return
         self.text.append(data)
         if self.active:
             self.values[self.active].append(data)
@@ -63,16 +82,25 @@ def _text_posting(html, evidence_ref):
         title=title, description=body, opportunity_type="UNKNOWN",
         posting_status="UNVERIFIED", deadline_at=None, raw_deadline=None,
         canonical_apply_url=None, evidence_ref=f"{evidence_ref}#html-h1",
+        extraction_method="html_h1",
     )
 
 
-def extract_postings(html, evidence_ref):
+def extract_postings(html, evidence_ref, *, allow_text_fallback=True):
+    """Return JSON-LD JobPosting items; optionally fall back to a single <h1>-based posting.
+
+    allow_text_fallback=False must be used for listing/search pages: a listing
+    page is never one posting, even if its text contains apply phrases.
+    """
     parser = _Scripts()
     parser.feed(html)
     parser.close()
     result = []
     for block_index, block in enumerate(parser.blocks):
-        document = json.loads(block)
+        try:
+            document = json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            continue  # malformed JSON-LD block must not abort the whole source
         nodes = document if isinstance(document, list) else [document]
         for node in nodes:
             if not isinstance(node, dict):
@@ -86,8 +114,9 @@ def extract_postings(html, evidence_ref):
                     deadline_at=None, raw_deadline=item.get("validThrough"),
                     canonical_apply_url=None,
                     evidence_ref=f"{evidence_ref}#jsonld-{block_index}-{len(result)}-{index}",
+                    extraction_method="jsonld",
                 ))
-    if not result:
+    if not result and allow_text_fallback:
         fallback = _text_posting(html, evidence_ref)
         if fallback:
             result.append(fallback)

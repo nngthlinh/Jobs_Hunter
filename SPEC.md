@@ -128,20 +128,31 @@ Colab dùng thư mục Drive tương ứng, không dùng trực tiếp ổ G:.
 
 ## 6. API và model
 
-Cấu hình được người dùng lựa chọn:
-- Dịch vụ: https://gpt.teamsoclo.site/
-- Tên Secret trên Colab: TEAMSOCLO_API_KEY
-- Discovery: claude-opus-5
-- Curator: claude-opus-5
-- Matcher: claude-opus-5
-- Writer: claude-opus-5
-- Reviewer: claude-opus-5
+Theo yêu cầu chuyển khỏi TeamSoclo ngày 2026-12-10, notebook chính dùng FCC:
+- FCC chạy trong cùng Colab runtime với pipeline, tại http://127.0.0.1:8082/v1.
+- Giao thức Chat Completions; không chuyển tiếp Authorization qua redirect.
+- NVIDIA mặc định: NVIDIA_NIM_API_KEY, model nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b.
+- OpenRouter là lựa chọn tường minh: OPENROUTER_API_KEY, model open_router/openrouter/free.
+- Model ID và pin free-claude-code==6.19.58 lấy từ notebook FCC do người dùng cung cấp.
+- Ảnh Colab của người dùng xác nhận hai provider trả lời thử thành công;
+  chưa xác nhận JSON, chất lượng đánh giá hoặc chạy đủ 500 vị trí.
+- Gemini không bắt buộc và không tự dùng/fallback vì người dùng báo lỗi.
+- Cả năm role dùng model FCC được chọn; không giữ override model TeamSoclo.
+- Chỉ đọc Secret của provider đã chọn sau approval; restart FCC do setup sở hữu
+  để nạp key mới. Server không thuộc setup trên cổng 8082 phải được người dùng xử lý.
+- Kiểm tra một phản hồi JSON synthetic trước khi đọc Profile/chạy pipeline;
+  lỗi phải dừng và không tự đổi model/provider. Không mặc định bật JSON mode
+  vì pipeline hiện nhận JSON từ nội dung Chat Completions.
+- Giữ mục tiêu 500 vị trí lần đầu / 200 vị trí mới các lần sau, approval,
+  xác nhận Profile, checkpoint và resume. Không xoá lịch sử để ép về lượt đầu.
+- Cấu hình TeamSoclo legacy trong thư viện được giữ để tương thích;
+  notebook FCC không yêu cầu TEAMSOCLO_API_KEY.
 
 Không ghi giá trị key vào code, Excel, log hoặc tài liệu.
 
 Tên model là ID theo danh sách của dịch vụ.
-Đường dẫn API cụ thể, giao thức và cấu hình hiện có trong notebook
-chưa được đối chiếu; không tự giả định endpoint hoặc đổi model.
+Không tự giả định model khác hoặc đổi provider khi xảy ra lỗi. Endpoint FCC
+được đối chiếu từ source notebook người dùng cung cấp; khả năng JSON cần preflight.
 
 Không đặt thêm trần chi phí API. Giới hạn vận hành là số vị trí
 và tối đa 30 vòng cho mỗi bộ hồ sơ; không bỏ approval gate hiện có.

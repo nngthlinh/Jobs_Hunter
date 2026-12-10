@@ -164,6 +164,15 @@ class JobHunterPipeline:
             is_first_run=is_first_run,
             run_date=ref_date.isoformat(),
         )
+        # Preserve prior api_calls/usage_totals when resuming an interrupted run across processes.
+        self._usage_base_calls = int(state.get("api_calls", 0) or 0)
+        prior_usage = state.get("usage_totals") or {}
+        self._usage_base_totals = {
+            k: int(prior_usage.get(k, 0) or 0)
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        }
+        self._usage_session_start_calls = self.llm_client.call_count
+        self._usage_session_start_totals = dict(self.llm_client.usage_totals)
 
         try:
             # 1. Discovery (resumable per source seed)
@@ -191,7 +200,10 @@ class JobHunterPipeline:
                     _safe_print(
                         f"  [Discovery {len(checked_so_far)}/{total_sources}] "
                         f"{source_summary['source_id']}: fetched={source_summary['fetched']}, "
-                        f"accepted_new={source_summary['accepted_new']} (tổng={len(candidates_so_far)})"
+                        f"accepted_new={source_summary['accepted_new']}, "
+                        f"pages={source_summary.get('pages_visited', 0)}, "
+                        f"http={source_summary.get('http_status_counts', {})} "
+                        f"(tổng={len(candidates_so_far)})"
                     )
 
                 disc = self.scout.run(
@@ -210,8 +222,10 @@ class JobHunterPipeline:
                     "new_verified_count": disc.new_verified_count,
                     "duplicates_skipped": disc.duplicates_skipped,
                     "unverified_skipped": disc.unverified_skipped,
+                    "unverified_reasons": disc.unverified_reasons,
                     "shortfall": disc.shortfall,
                     "shortfall_reported": disc.shortfall_reported,
+                    "listing_pages_rejected": disc.listing_pages_rejected,
                     "sources_checked": disc.sources_checked,
                 }
                 state["stages"]["discovery_done"] = True
@@ -326,14 +340,15 @@ class JobHunterPipeline:
                 merged_by_uid[uid] = merged
 
             combined_jobs = list(merged_by_uid.values())
+            self._sync_usage(state)
             report = write_or_refresh_workbook(
                 self.output_dir,
                 combined_jobs,
                 today=ref_date,
                 run_summary={
                     "run_id": active_id,
-                    "api_completion_calls": self.llm_client.call_count,
-                    "usage_totals": dict(self.llm_client.usage_totals),
+                    "api_completion_calls": state["api_calls"],
+                    "usage_totals": dict(state["usage_totals"]),
                     "discovery_summary": state["discovery_summary"],
                 },
                 workbook_name=self.config.paths.workbook_filename,
@@ -342,13 +357,16 @@ class JobHunterPipeline:
             state["stages"]["excel_exported"] = True
             state["excel_report"] = report
             state["status"] = "COMPLETED"
+            state["last_error"] = None
             self._sync_usage(state)
             self.checkpoint_mgr.save(state)
 
             all_new_fingerprints = list(dict.fromkeys(
                 fp for fp in (
                     [c.get("discovery_fingerprint", "") for c in state["discovered_candidates"]]
+                    + [c.get("discovery_alt_key", "") for c in state["discovered_candidates"]]
                     + [j.get("fingerprint", "") for j in state["curated_jobs"]]
+                    + [j.get("alt_identity_key", "") for j in state["curated_jobs"]]
                 )
                 if fp
             ))
@@ -360,12 +378,34 @@ class JobHunterPipeline:
             )
             return state
         except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
             state["status"] = "INTERRUPTED"
-            state["last_error"] = f"{type(exc).__name__}: {exc}"
+            state["last_error"] = err_text
+            history_errs = list(state.get("error_history") or [])
+            history_errs.append({
+                "error": err_text,
+                "at": datetime.now(timezone.utc).isoformat(),
+            })
+            state["error_history"] = history_errs
             self._sync_usage(state)
             self.checkpoint_mgr.save(state)
             raise
 
     def _sync_usage(self, state: dict[str, Any]) -> None:
-        state["api_calls"] = self.llm_client.call_count
-        state["usage_totals"] = dict(self.llm_client.usage_totals)
+        base_calls = getattr(self, "_usage_base_calls", 0)
+        start_calls = getattr(self, "_usage_session_start_calls", 0)
+        base_totals = getattr(
+            self,
+            "_usage_base_totals",
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+        start_totals = getattr(
+            self,
+            "_usage_session_start_totals",
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+        state["api_calls"] = base_calls + max(0, self.llm_client.call_count - start_calls)
+        state["usage_totals"] = {
+            k: base_totals.get(k, 0) + max(0, int(self.llm_client.usage_totals.get(k, 0)) - int(start_totals.get(k, 0)))
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        }
