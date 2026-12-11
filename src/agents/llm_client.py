@@ -283,6 +283,7 @@ class ChatCompletionsClient:
         validator: Callable[[Any], str | None] | None = None,
     ) -> tuple[Any, CompletionResult]:
         attempt_messages = [dict(m) for m in messages]
+        attempt_max_tokens = self.api_config.max_tokens if max_tokens is None else max_tokens
         last_error_msg = ""
         last_result: CompletionResult | None = None
 
@@ -290,7 +291,7 @@ class ChatCompletionsClient:
             result = self.complete(
                 model=model,
                 messages=attempt_messages,
-                max_tokens=max_tokens,
+                max_tokens=attempt_max_tokens,
                 temperature=temperature,
             )
             last_result = result
@@ -314,18 +315,32 @@ class ChatCompletionsClient:
                     else "a JSON array [...]" if expected_type is list
                     else "valid JSON"
                 )
-                attempt_messages = [
-                    *attempt_messages,
-                    {"role": "assistant", "content": result.content or ""},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Your previous response was invalid ({last_error_msg}). "
-                            f"Respond with ONLY {schema_hint} matching the requested schema, "
-                            "with no prose, bracketed notes, or markdown fences."
-                        ),
-                    },
-                ]
+                if result.finish_reason == "length":
+                    attempt_max_tokens = min(16384, max(int(attempt_max_tokens or 4096), 4096) * 2)
+                    attempt_messages = [
+                        *[dict(m) for m in messages],
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Your previous response was truncated due to length (finish_reason='length') "
+                                f"before closing the JSON. Return a MORE CONCISE, complete and valid {schema_hint} "
+                                "matching the requested schema, with no prose or markdown fences."
+                            ),
+                        },
+                    ]
+                else:
+                    attempt_messages = [
+                        *attempt_messages,
+                        {"role": "assistant", "content": result.content or ""},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Your previous response was invalid ({last_error_msg}). "
+                                f"Respond with ONLY {schema_hint} matching the requested schema, "
+                                "with no prose, bracketed notes, or markdown fences."
+                            ),
+                        },
+                    ]
 
         preview = (last_result.content if last_result else "")[:200]
         finish = last_result.finish_reason if last_result else None

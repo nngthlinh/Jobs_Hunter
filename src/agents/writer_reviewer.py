@@ -12,6 +12,9 @@ from src.config import MAX_WRITER_REVIEWER_ROUNDS
 from src.core.profile_usage_policy import check_text
 from .llm_client import ChatCompletionsClient
 
+WRITER_MAX_TOKENS = 12288
+REVIEWER_MAX_TOKENS = 6144
+
 
 @dataclass(frozen=True)
 class PackageOutcome:
@@ -196,9 +199,11 @@ class WriterReviewerRunner:
         rounds_completed = len(log_entries)
 
         for rnd in range(start_round, self.max_rounds + 1):
+            writer_max_tokens = max(self.llm_client.api_config.max_tokens, WRITER_MAX_TOKENS)
             writer_payload, _ = self.llm_client.complete_json(
                 model=self.writer_model,
                 expected_type=dict,
+                max_tokens=writer_max_tokens,
                 messages=[
                     {
                         "role": "system",
@@ -208,6 +213,8 @@ class WriterReviewerRunner:
                             "exaggerate, or force-fit facts. Demonstrate 'why me' with concrete evidence. "
                             "Use the language required by the JD (default English). Create cv.md, "
                             "cover_letter.md, answers.md and any other JD-requested documents. "
+                            "Keep each document crisp and focused (typically 350-700 words per file) so the "
+                            "entire JSON object fits cleanly without truncation. "
                             "If critical personal facts that only the user can supply are missing, list them "
                             "in missing_user_facts instead of guessing. "
                             "Return JSON: {language, documents: {filename: content}, why_me_evidence: list, "
@@ -269,9 +276,11 @@ class WriterReviewerRunner:
 
             policy_violations = _check_policy_violations(confirmed_profile, current_docs)
 
+            reviewer_max_tokens = max(self.llm_client.api_config.max_tokens, REVIEWER_MAX_TOKENS)
             reviewer_payload, _ = self.llm_client.complete_json(
                 model=self.reviewer_model,
                 expected_type=dict,
+                max_tokens=reviewer_max_tokens,
                 messages=[
                     {
                         "role": "system",

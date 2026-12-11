@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from src.config import DAILY_NEW_TARGET_JOBS, FIRST_DAY_TARGET_JOBS
+from src.config import DAILY_NEW_TARGET_JOBS, DEFAULT_USER_AGENT, FIRST_DAY_TARGET_JOBS
 from src.core.posting_extraction import extract_postings
 from src.core.url_rules import alt_identity_key, is_listing_like_url, normalize_url
 from .llm_client import ChatCompletionsClient, InvalidModelJsonError, LLMTimeoutError
@@ -89,6 +89,157 @@ class DiscoveryResult:
 
 
 DEFAULT_EU_SEEDS: tuple[SourceSeed, ...] = (
+    # --- Nordic Official University & Research Portals (Priority: DK, FI, NO, SE) ---
+    SourceSeed(
+        source_id="dtu_dk_jobs",
+        name="Technical University of Denmark (DTU)",
+        url="https://www.dtu.dk/english/about/job-and-career/vacant-positions",
+        connector_type="html",
+        region="EU (Denmark)",
+        role_scope="PhD & Research",
+        organization="Technical University of Denmark (DTU)",
+        country="Denmark",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="ku_dk_phd",
+        name="University of Copenhagen (KU) PhD Vacancies",
+        url="https://employment.ku.dk/phd/",
+        connector_type="html",
+        region="EU (Denmark)",
+        role_scope="PhD & Research",
+        organization="University of Copenhagen",
+        country="Denmark",
+        max_pages=3,
+        max_detail_links=25,
+        detail_url_patterns=("show=", "/phd/"),
+    ),
+    SourceSeed(
+        source_id="au_dk_jobs",
+        name="Aarhus University Vacant Positions",
+        url="https://international.au.dk/about/profile/vacant-positions",
+        connector_type="html",
+        region="EU (Denmark)",
+        role_scope="PhD & Research",
+        organization="Aarhus University",
+        country="Denmark",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="aau_dk_jobs",
+        name="Aalborg University Vacancies",
+        url="https://www.vacancies.aau.dk/",
+        connector_type="html",
+        region="EU (Denmark)",
+        role_scope="PhD & Research",
+        organization="Aalborg University",
+        country="Denmark",
+        max_pages=3,
+        max_detail_links=25,
+        detail_url_patterns=("/show-vacancy", "/vacancy"),
+    ),
+    SourceSeed(
+        source_id="aalto_fi_jobs",
+        name="Aalto University Open Positions",
+        url="https://www.aalto.fi/en/open-positions",
+        connector_type="html",
+        region="EU (Finland)",
+        role_scope="PhD & Research",
+        organization="Aalto University",
+        country="Finland",
+        max_pages=3,
+        max_detail_links=25,
+        detail_url_patterns=("/open-positions/",),
+    ),
+    SourceSeed(
+        source_id="helsinki_fi_jobs",
+        name="University of Helsinki Open Positions",
+        url="https://www.helsinki.fi/en/about-us/careers/open-positions",
+        connector_type="html",
+        region="EU (Finland)",
+        role_scope="PhD & Research",
+        organization="University of Helsinki",
+        country="Finland",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="tuni_fi_jobs",
+        name="Tampere University Open Positions",
+        url="https://www.tuni.fi/en/about-us/working-at-tampere-university/open-positions",
+        connector_type="html",
+        region="EU (Finland)",
+        role_scope="PhD & Research",
+        organization="Tampere University",
+        country="Finland",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="jobbnorge_no_jobs",
+        name="Jobbnorge Norway Academic & Research Portal",
+        url="https://www.jobbnorge.no/en/available-jobs",
+        connector_type="html",
+        region="EU/EEA (Norway)",
+        role_scope="PhD & Research",
+        country="Norway",
+        max_pages=4,
+        max_detail_links=25,
+        detail_url_patterns=("/available-jobs/job/",),
+        page_param="page",
+        page_start=1,
+    ),
+    SourceSeed(
+        source_id="ntnu_no_jobs",
+        name="NTNU Vacancies",
+        url="https://www.ntnu.edu/vacancies",
+        connector_type="html",
+        region="EU/EEA (Norway)",
+        role_scope="PhD & Research",
+        organization="NTNU",
+        country="Norway",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="uio_no_jobs",
+        name="University of Oslo (UiO) Vacancies",
+        url="https://www.uio.no/english/about/vacancies/",
+        connector_type="html",
+        region="EU/EEA (Norway)",
+        role_scope="PhD & Research",
+        organization="University of Oslo",
+        country="Norway",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="kth_se_jobs",
+        name="KTH Royal Institute of Technology Vacancies",
+        url="https://www.kth.se/en/om/work-at-kth/lediga-jobb-pa-kth-1.572149",
+        connector_type="html",
+        region="EU (Sweden)",
+        role_scope="PhD & Research",
+        organization="KTH Royal Institute of Technology",
+        country="Sweden",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    SourceSeed(
+        source_id="chalmers_se_jobs",
+        name="Chalmers University of Technology Vacancies",
+        url="https://www.chalmers.se/en/about-chalmers/work-with-us/vacancies/",
+        connector_type="html",
+        region="EU (Sweden)",
+        role_scope="PhD & Research",
+        organization="Chalmers University of Technology",
+        country="Sweden",
+        max_pages=3,
+        max_detail_links=25,
+    ),
+    # --- Core EU PhD & University Portals ---
     SourceSeed(
         source_id="euraxess_eu",
         name="EURAXESS EU Research & PhD Portal",
@@ -189,17 +340,7 @@ DEFAULT_EU_SEEDS: tuple[SourceSeed, ...] = (
         max_pages=1,
         follow_detail_links=False,
     ),
-    # --- Additional EU PhD & University Portals / RSS ---
-    SourceSeed(
-        source_id="jobs_ac_uk_phd",
-        name="jobs.ac.uk PhD Feed",
-        url="https://www.jobs.ac.uk/jobs/phd/?format=rss",
-        connector_type="rss",
-        region="UK/Europe",
-        role_scope="PhD & Research",
-        max_pages=1,
-        follow_detail_links=False,
-    ),
+    # --- Additional EU PhD & University Portals ---
     SourceSeed(
         source_id="findaphd_eu",
         name="FindAPhD Europe",
@@ -331,7 +472,11 @@ BINARY_URL_SUFFIXES = (
 def default_http_fetcher(url: str, timeout: int = 20) -> tuple[int, bytes, str]:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AI-Job-Hunter-Scout/2.0"},
+        headers={
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
         method="GET",
     )
     try:
@@ -700,16 +845,25 @@ class JsonApiConnector:
                         raw.get("organization")
                         or raw.get("employer")
                         or raw.get("company_name")
+                        or raw.get("companyName")
                         or raw.get("company")
                         or raw.get("institution")
                         or self.seed.organization
                         or self.seed.name
                     )
-                    title = raw.get("title") or raw.get("position") or raw.get("name") or raw.get("text") or ""
+                    title = (
+                        raw.get("title")
+                        or raw.get("jobTitle")
+                        or raw.get("position")
+                        or raw.get("name")
+                        or raw.get("text")
+                        or ""
+                    )
                     desc = (
                         raw.get("description")
                         or raw.get("jobDescription")
                         or raw.get("descriptionPlain")
+                        or raw.get("jobExcerpt")
                         or raw.get("summary")
                         or raw.get("content")
                         or ""

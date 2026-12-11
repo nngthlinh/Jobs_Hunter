@@ -37,15 +37,40 @@ def _chat_resp(obj, *, prompt_tokens=10, completion_tokens=5):
 
 class Priority2CoverageTests(unittest.TestCase):
     def test_expanded_default_seeds_cover_phd_and_industry_connectors(self):
-        self.assertGreaterEqual(len(DEFAULT_EU_SEEDS), 10)
+        self.assertGreaterEqual(len(DEFAULT_EU_SEEDS), 20)
         types = {s.connector_type for s in DEFAULT_EU_SEEDS}
-        self.assertEqual(types, {"html", "json_api", "rss"})
+        self.assertTrue({"html", "json_api"}.issubset(types))
         scopes = " ".join(s.role_scope.casefold() for s in DEFAULT_EU_SEEDS)
         self.assertIn("phd", scopes)
         self.assertIn("industry", scopes)
-        # All IDs unique
+        # All IDs unique, broken 404 RSS removed, and Nordic universities prioritized first
         ids = [s.source_id for s in DEFAULT_EU_SEEDS]
         self.assertEqual(len(ids), len(set(ids)))
+        self.assertNotIn("jobs_ac_uk_phd", ids)
+        nordic_countries = {s.country for s in DEFAULT_EU_SEEDS[:12]}
+        self.assertTrue({"Denmark", "Finland", "Norway", "Sweden"}.issubset(nordic_countries))
+
+    def test_json_api_parses_jobicy_v2_fields(self):
+        payload = json.dumps({
+            "jobs": [{
+                "jobTitle": "Senior Energy Data Engineer",
+                "companyName": "NordicGrid AB",
+                "jobDescription": "Build European energy analytics pipelines.",
+                "jobGeo": "Europe",
+                "url": "https://jobicy.example/jobs/999",
+            }]
+        }).encode("utf-8")
+        conn = JsonApiConnector(SourceSeed(
+            "jobicy_test", "Jobicy", "https://jobicy.example/api/v2/remote-jobs", "json_api", max_pages=1
+        ))
+        items = conn.fetch_postings(fetcher=lambda u: (200, payload, "application/json"))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Senior Energy Data Engineer")
+        self.assertEqual(items[0]["organization"], "NordicGrid AB")
+        scout = DiscoveryScout(connectors=[conn], fetcher=lambda u: (200, payload, "application/json"))
+        res = scout.run(is_first_run=True, first_day_target=50)
+        self.assertEqual(res.new_verified_count, 1)
+        self.assertEqual(res.unverified_skipped, 0)
 
     def test_load_source_seeds_parses_pagination_and_queries(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +368,126 @@ class Priority3TelemetryAndResumeTests(unittest.TestCase):
         self.assertNotIn("read_teamsoclo_secret", cell2_src)
         for idx, cell in enumerate(code_cells, start=1):
             compile("".join(cell["source"]), f"cell_{idx}.py", "exec")
+
+    def test_writer_uses_higher_max_tokens_and_length_retry_bumps_limit(self):
+        from src.agents.llm_client import ChatCompletionsClient
+        from src.agents.writer_reviewer import REVIEWER_MAX_TOKENS, WRITER_MAX_TOKENS, WriterReviewerRunner
+        from src.config import ApiConfig
+
+        seen_calls = []
+
+        def transport(url, headers, payload, timeout, follow_redirects):
+            seen_calls.append({
+                "max_tokens": payload["max_tokens"],
+                "messages": payload["messages"],
+            })
+            if len(seen_calls) == 1:
+                return 200, {
+                    "model": payload["model"],
+                    "choices": [{
+                        "message": {"role": "assistant", "content": '{"language": "English", "documents": {"cv.md": "# Truncated...'},
+                        "finish_reason": "length",
+                    }],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 4096, "total_tokens": 4146},
+                }
+            if len(seen_calls) == 2:
+                return _chat_resp({
+                    "language": "English",
+                    "documents": {"cv.md": "CV", "cover_letter.md": "CL", "answers.md": "Ans"},
+                    "why_me_evidence": ["Thesis"],
+                    "rebuttal": "",
+                    "missing_user_facts": [],
+                })
+            return _chat_resp({
+                "reviewer_persona": "Professor",
+                "approved": True,
+                "missing_user_facts": [],
+                "verdict_summary": "Approved.",
+                "critical_issues": [],
+                "revision_requests": [],
+                "remaining_limitations": [],
+            })
+
+        client = ChatCompletionsClient(ApiConfig(max_tokens=4096), lambda: "mock-key", transport=transport)
+        runner = WriterReviewerRunner(client, writer_model="claude-opus-5", reviewer_model="claude-opus-5", max_rounds=3)
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = runner.run_for_job(
+                {"job_uid": "job_test_len", "title": "PhD Energy", "employer": "DTU", "role_type": "PhD", "description": "Energy"},
+                {"confirmed_by_user": True, "disciplines": ["Energy"], "core_knowledge": ["Python"], "specializations": [], "strengths": [], "gaps": [], "verified_facts": {}},
+                Path(tmp),
+            )
+        self.assertEqual(outcome.package_status, "Đạt")
+        self.assertEqual(len(seen_calls), 3)
+        self.assertEqual(seen_calls[0]["max_tokens"], WRITER_MAX_TOKENS)
+        self.assertEqual(seen_calls[1]["max_tokens"], 16384)
+        self.assertFalse(any(m.get("role") == "assistant" for m in seen_calls[1]["messages"]))
+        self.assertEqual(seen_calls[2]["max_tokens"], REVIEWER_MAX_TOKENS)
+
+    def test_serper_two_key_failover_and_source_finder_homepage_linkedin(self):
+        from src.agents.source_finder import SerperSearchClient, SourceFinder
+
+        used_keys = []
+
+        def fake_serper_post(url, headers, payload, timeout):
+            used_keys.append(headers["X-API-KEY"])
+            if headers["X-API-KEY"] == "key-1":
+                return 402, b""  # quota exhausted -> fail over to key-2
+            q = payload["q"]
+            if "linkedin.com/jobs/view" in q:
+                return 200, json.dumps({
+                    "organic": [
+                        {"link": "https://www.linkedin.com/jobs/view/1234567890/", "title": "Energy Analyst - NordicCo"},
+                        {"link": "https://www.linkedin.com/feed/", "title": "LinkedIn Feed"},
+                    ]
+                }).encode("utf-8")
+            return 200, json.dumps({
+                "organic": [
+                    {"link": "https://nordicco.teamtailor.com/jobs", "title": "NordicCo Careers"},
+                ]
+            }).encode("utf-8")
+
+        client = SerperSearchClient(["key-1", "key-2"], post_fn=fake_serper_post)
+        hits = client.search("urban energy", num=5)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(used_keys, ["key-1", "key-2"])
+        self.assertEqual(client.failovers, 1)
+
+        # Homepage career-link discovery finds subdomain (employment.uni.dk) + LinkedIn public job view
+        pages = {
+            "https://uni.dk": b'<html><body><a href="https://employment.uni.dk/phd/">Open PhD positions</a></body></html>',
+            "https://employment.uni.dk/phd/": b'<html><body><a href="/phd/vacancy-99">PhD Energy</a></body></html>',
+            "https://nordicco.teamtailor.com/jobs": b'<html><body><a href="/jobs/42-energy-eng">Energy Eng</a></body></html>',
+            "https://www.linkedin.com/jobs/view/1234567890/": (
+                b'<html><script type="application/ld+json">'
+                b'{"@type":"JobPosting","title":"Energy Analyst","description":"Grid modeling"}'
+                b'</script></html>'
+            ),
+        }
+
+        def fake_fetcher(url):
+            if "api.ror.org" in url:
+                return 200, json.dumps({"items": [{
+                    "names": [{"value": "Uni DK", "types": ["ror_display"]}],
+                    "links": [{"type": "website", "value": "https://uni.dk"}],
+                }]}).encode("utf-8"), "application/json"
+            body = pages.get(url)
+            return (200, body, "text/html") if body else (404, b"", "")
+
+        finder = SourceFinder(
+            fetcher=fake_fetcher,
+            countries=(("Denmark", "DK"),),
+            max_new_sources=10,
+            serper_client=client,
+            keywords=("Urban Energy",),
+        )
+        report = finder.discover_sources()
+        urls = {s.url for s in report.discovered_seeds}
+        self.assertIn("https://employment.uni.dk/phd/", urls)
+        self.assertIn("https://nordicco.teamtailor.com/jobs", urls)
+        self.assertIn("https://www.linkedin.com/jobs/view/1234567890/", urls)
+        self.assertNotIn("https://www.linkedin.com/feed/", urls)
+        li_seed = next(s for s in report.discovered_seeds if "linkedin.com" in s.url)
+        self.assertFalse(li_seed.follow_detail_links)
 
 
 if __name__ == "__main__":

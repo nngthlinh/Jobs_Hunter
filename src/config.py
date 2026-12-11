@@ -54,7 +54,7 @@ class ApiConfig:
     protocol: str = API_PROTOCOL
     secret_name: str = SECRET_NAME
     follow_redirects: bool = FOLLOW_REDIRECTS
-    timeout_seconds: int = 120
+    timeout_seconds: int = 600
     max_tokens: int = 4096
     temperature: float = 0.2
 

@@ -29,7 +29,7 @@ from .discovery import (
 )
 from .llm_client import ChatCompletionsClient, TransportFn
 from .matcher import ProfileMatchExpert, ProfileStore
-from .source_finder import SourceFinder
+from .source_finder import SERPER_SECRET_NAMES, SerperSearchClient, SourceFinder, load_search_keywords
 from .writer_reviewer import WriterReviewerRunner
 
 
@@ -96,8 +96,9 @@ class JobHunterPipeline:
             self._use_source_finder = (connectors is None) or (source_finder is not None)
         else:
             self._use_source_finder = bool(enable_source_finder)
+        saved_keywords = load_search_keywords(self.output_dir / "search_keywords.json")
         self.source_finder = source_finder if source_finder is not None else (
-            SourceFinder(fetcher=self.scout.fetcher) if self._use_source_finder else None
+            SourceFinder(fetcher=self.scout.fetcher, keywords=saved_keywords) if self._use_source_finder else None
         )
         self.curator = OpportunityCurator(
             llm_client=self.llm_client,
@@ -113,6 +114,28 @@ class JobHunterPipeline:
             reviewer_model=self.config.models.for_role("reviewer"),
             max_rounds=self.config.limits.max_writer_reviewer_rounds,
         )
+
+    def configure_search(
+        self,
+        *,
+        keywords: Sequence[str] | None = None,
+        serper_keys_provider: Callable[[], Sequence[str]] | None = None,
+    ) -> None:
+        """Configure optional Google/Serper search keys (approval-gated) and keywords for SourceFinder."""
+        if self.source_finder is None:
+            return
+        if keywords is not None:
+            saved_kw = load_search_keywords(self.output_dir / "search_keywords.json")
+            merged_kw = list(dict.fromkeys(
+                str(k).strip() for k in [*keywords, *saved_kw] if str(k).strip()
+            ))
+            self.source_finder.keywords = tuple(merged_kw)
+        if serper_keys_provider is not None:
+            def _gated_serper_keys() -> list[str]:
+                self.approval_gate.require_approved(self._active_run_id)
+                return [str(k).strip() for k in (serper_keys_provider() or ()) if str(k).strip()]
+
+            self.source_finder.serper_client = SerperSearchClient(_gated_serper_keys)
 
     def synthesize_profile_for_confirmation(self, *, approval_run_id: str = "*") -> dict[str, Any]:
         """Step 0: Synthesize profile documents and wait for explicit user confirmation."""

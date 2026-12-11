@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import hashlib
+import http.client
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -12,7 +13,10 @@ import re
 import threading
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
+import urllib.error
+import urllib.request
 
+from src.config import DEFAULT_USER_AGENT
 from src.core.posting_extraction import extract_postings
 from src.core.url_rules import normalize_url
 from .discovery import (
@@ -27,6 +31,10 @@ from .discovery import (
 
 ROR_API_URL = "https://api.ror.org/v2/organizations"
 DUCKDUCKGO_HTML_URL = "https://html.duckduckgo.com/html/"
+SERPER_API_URL = "https://google.serper.dev/search"
+SERPER_SECRET_NAMES = ("SERPER_API_KEY", "SERPER_API_KEY_2")
+
+SerperPostFn = Callable[[str, dict[str, str], dict[str, Any], int], tuple[int, bytes]]
 
 DEFAULT_COUNTRIES: tuple[tuple[str, str], ...] = (
     ("Denmark", "DK"),
@@ -46,8 +54,11 @@ DEFAULT_COUNTRIES: tuple[tuple[str, str], ...] = (
 )
 
 COMMON_CAREER_PATHS: tuple[str, ...] = (
+    "/en/open-positions",
+    "/open-positions",
     "/en/vacancies",
     "/vacancies",
+    "/english/about/vacancies",
     "/careers",
     "/jobs",
     "/phd",
@@ -55,6 +66,35 @@ COMMON_CAREER_PATHS: tuple[str, ...] = (
     "/en/jobs",
     "/about/vacancies",
     "/work-with-us",
+)
+
+HOMEPAGE_CAREER_HINTS = (
+    "vacanc",
+    "open-position",
+    "open position",
+    "vacant-position",
+    "vacant position",
+    "career",
+    "jobs",
+    "employment",
+    "work-with-us",
+    "work with us",
+    "work-at",
+    "lediga-jobb",
+    "lediga jobb",
+    "phd",
+    "recruit",
+    "jobbnorge",
+    "varbi",
+    "teamtailor",
+    "greenhouse",
+    "lever.co",
+    "ashbyhq",
+)
+
+ATS_SEARCH_SITES = (
+    "site:teamtailor.com OR site:boards.greenhouse.io OR site:jobs.lever.co "
+    "OR site:jobs.ashbyhq.com OR site:apply.workable.com"
 )
 
 IGNORED_DOMAINS = frozenset({
@@ -136,11 +176,180 @@ def _unwrap_ddg_url(href: str) -> str:
     return ""
 
 
-def _is_ignored_domain(url: str) -> bool:
+def _is_linkedin_public_job(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return (host == "linkedin.com" or host.endswith(".linkedin.com")) and "/jobs/view/" in parsed.path.lower()
+
+
+def _is_ignored_domain(url: str, *, allow_linkedin_jobs: bool = False) -> bool:
     host = (urlparse(url).hostname or "").lower()
     if not host:
         return True
+    if allow_linkedin_jobs and _is_linkedin_public_job(url):
+        return False
     return any(host == d or host.endswith("." + d) for d in IGNORED_DOMAINS)
+
+
+def _same_root_domain(host_a: str, host_b: str) -> bool:
+    a = [p for p in host_a.lower().split(".") if p]
+    b = [p for p in host_b.lower().split(".") if p]
+    if len(a) < 2 or len(b) < 2:
+        return host_a.lower() == host_b.lower()
+    return a[-2:] == b[-2:]
+
+
+def _discover_career_links_from_homepage(homepage_url: str, html: str, *, limit: int = 6) -> list[str]:
+    """Find likely career/vacancy links (including same-org subdomains and ATS portals) from a homepage."""
+    base_host = (urlparse(homepage_url).hostname or "").lower()
+    _, _, anchors = _parse_html_page(html)
+    found: list[str] = []
+    seen: set[str] = set()
+    ats_hosts = ("jobbnorge.no", "varbi.com", "teamtailor.com", "greenhouse.io", "lever.co", "ashbyhq.com", "workable.com")
+    for anchor in anchors:
+        href = anchor[0]
+        text = anchor[2] if len(anchor) > 2 else ""
+        label = anchor[3] if len(anchor) > 3 else ""
+        if not href or href.startswith(("#", "mailto:", "javascript:")):
+            continue
+        resolved = urljoin(homepage_url, href).split("#", 1)[0]
+        parsed = urlparse(resolved)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            continue
+        host = parsed.hostname.lower()
+        is_same_org = _same_root_domain(base_host, host)
+        is_ats = any(host == d or host.endswith("." + d) for d in ats_hosts)
+        if not (is_same_org or is_ats):
+            continue
+        combined = f"{parsed.path} {text} {label}".casefold()
+        if any(h in combined for h in HOMEPAGE_CAREER_HINTS):
+            norm = normalize_url(resolved)
+            if norm and norm not in seen and norm != normalize_url(homepage_url):
+                seen.add(norm)
+                found.append(resolved)
+                if len(found) >= limit:
+                    break
+    return found
+
+
+def _default_serper_post(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: int = 20,
+) -> tuple[int, bytes]:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            return int(status), resp.read(500_000)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), b""
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError):
+        return 0, b""
+
+
+class SerperSearchClient:
+    """Google Search via Serper.dev with automatic failover across multiple API keys."""
+
+    def __init__(
+        self,
+        api_keys: Sequence[str] | Callable[[], Sequence[str]] = (),
+        *,
+        post_fn: SerperPostFn | None = None,
+        endpoint: str = SERPER_API_URL,
+        timeout: int = 20,
+    ) -> None:
+        self._keys_source = api_keys
+        self._resolved_keys: list[str] | None = None
+        self._exhausted: set[int] = set()
+        self._lock = threading.Lock()
+        self._post_fn = post_fn or _default_serper_post
+        self.endpoint = endpoint
+        self.timeout = int(timeout)
+        self.queries_sent = 0
+        self.failovers = 0
+
+    def _get_keys(self) -> list[str]:
+        with self._lock:
+            if self._resolved_keys is None:
+                raw = self._keys_source() if callable(self._keys_source) else self._keys_source
+                self._resolved_keys = [str(k).strip() for k in (raw or ()) if str(k).strip()]
+            return list(self._resolved_keys)
+
+    def has_keys(self) -> bool:
+        keys = self._get_keys()
+        with self._lock:
+            return any(idx not in self._exhausted for idx in range(len(keys)))
+
+    def search(self, query: str, *, num: int = 10) -> list[dict[str, str]]:
+        keys = self._get_keys()
+        if not keys:
+            return []
+        for idx, key in enumerate(keys):
+            with self._lock:
+                if idx in self._exhausted:
+                    continue
+            headers = {
+                "X-API-KEY": key,
+                "Content-Type": "application/json",
+                "User-Agent": DEFAULT_USER_AGENT,
+            }
+            payload = {"q": query, "num": max(1, min(20, int(num)))}
+            status, raw = self._post_fn(self.endpoint, headers, payload, self.timeout)
+            with self._lock:
+                self.queries_sent += 1
+            if status in (401, 402, 403, 429):
+                with self._lock:
+                    self._exhausted.add(idx)
+                    if idx + 1 < len(keys):
+                        self.failovers += 1
+                continue
+            if not (200 <= status < 300) or not raw:
+                return []
+            try:
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                return []
+            organic = data.get("organic") if isinstance(data, dict) else []
+            if not isinstance(organic, list):
+                return []
+            results: list[dict[str, str]] = []
+            for item in organic:
+                if not isinstance(item, dict):
+                    continue
+                link = str(item.get("link") or "").strip()
+                if not link:
+                    continue
+                results.append({
+                    "url": link,
+                    "title": str(item.get("title") or "").strip(),
+                    "snippet": str(item.get("snippet") or "").strip(),
+                })
+            return results
+        return []
+
+
+def load_search_keywords(path: str | Path) -> list[str]:
+    """Load optional keyword list from search_keywords.json (list or {keywords: [...]})."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    raw_text = p.read_text(encoding="utf-8-sig").strip()
+    if not raw_text:
+        return []
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get("keywords") or []
+    else:
+        return []
+    return [str(k).strip() for k in items if str(k).strip()]
 
 
 def _slug_source_id(prefix: str, url: str) -> str:
@@ -205,7 +414,7 @@ class SourceDiscoveryReport:
 
 
 class SourceFinder:
-    """Agent A: discovers university & startup career websites using free ROR + DuckDuckGo."""
+    """Agent A: discovers official university, company ATS & public job websites via Serper + ROR + DDG."""
 
     def __init__(
         self,
@@ -214,11 +423,50 @@ class SourceFinder:
         countries: Sequence[tuple[str, str]] = DEFAULT_COUNTRIES,
         max_new_sources: int = 20,
         max_workers: int = 6,
+        serper_client: SerperSearchClient | None = None,
+        keywords: Sequence[str] = (),
     ) -> None:
         self.fetcher = fetcher or default_http_fetcher
         self.countries = tuple(countries)
         self.max_new_sources = max(1, int(max_new_sources))
         self.max_workers = max(1, int(max_workers))
+        self.serper_client = serper_client
+        self.keywords = tuple(str(k).strip() for k in keywords if str(k).strip())
+
+    def search_serper(
+        self,
+        query: str,
+        *,
+        country_name: str,
+        role_scope: str,
+        limit: int = 8,
+        allow_linkedin_jobs: bool = False,
+    ) -> list[dict[str, str]]:
+        """Query Google Search via Serper.dev (with automatic multi-key failover)."""
+        if self.serper_client is None or not self.serper_client.has_keys():
+            return []
+        hits = self.serper_client.search(query, num=min(20, max(limit, 10)))
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for hit in hits:
+            href = hit.get("url", "")
+            if _is_ignored_domain(href, allow_linkedin_jobs=allow_linkedin_jobs):
+                continue
+            norm = normalize_url(href)
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            title = hit.get("title", "")
+            out.append({
+                "url": href,
+                "organization": title[:80] if title else (urlparse(href).hostname or ""),
+                "country": country_name,
+                "role_scope": role_scope,
+                "origin": "serper_linkedin" if _is_linkedin_public_job(href) else "serper",
+            })
+            if len(out) >= limit:
+                break
+        return out
 
     def search_ror_universities(
         self,
@@ -329,7 +577,22 @@ class SourceFinder:
             urls_to_try.append(candidate["url"])
         elif candidate.get("homepage"):
             base = candidate["homepage"].rstrip("/")
-            urls_to_try.extend(urljoin(base + "/", p.lstrip("/")) for p in COMMON_CAREER_PATHS)
+            # First inspect the organization's homepage for real career/vacancy links
+            # (catches subdomains like employment.ku.dk, vacancies.aau.dk, and ATS links).
+            try:
+                hp_status, hp_body, _ = self.fetcher(base)
+                if 200 <= hp_status < 300 and hp_body:
+                    hp_html = hp_body.decode("utf-8", errors="replace")
+                    urls_to_try.extend(_discover_career_links_from_homepage(base, hp_html))
+            except Exception:
+                pass
+            seen_try = {normalize_url(u) for u in urls_to_try}
+            for p in COMMON_CAREER_PATHS:
+                cand_url = urljoin(base + "/", p.lstrip("/"))
+                norm_c = normalize_url(cand_url)
+                if norm_c not in seen_try:
+                    seen_try.add(norm_c)
+                    urls_to_try.append(cand_url)
 
         last_status = 0
         last_reason = "no_candidate_url"
@@ -368,16 +631,24 @@ class SourceFinder:
                 if _looks_blocked_html(raw_text):
                     last_reason = "js_or_captcha_blocked"
                     continue
-                _, _, anchors = _parse_html_page(raw_text)
-                detail_links = _extract_detail_links(
-                    anchors, target_url, (), exclude_urls=set(), limit=10
-                )
-                structured = extract_postings(raw_text, target_url)
-                if not detail_links and not structured:
-                    last_reason = "no_job_links_found"
-                    continue
-                if detail_links:
-                    patterns = DEFAULT_DETAIL_HINTS
+                if _is_linkedin_public_job(target_url):
+                    # LinkedIn public job view page is a single posting, not a multi-link directory.
+                    structured = extract_postings(raw_text, target_url)
+                    if not structured and len(raw_text) < 4000:
+                        last_reason = "linkedin_login_or_empty"
+                        continue
+                    follow_details = False
+                else:
+                    _, _, anchors = _parse_html_page(raw_text)
+                    detail_links = _extract_detail_links(
+                        anchors, target_url, (), exclude_urls=set(), limit=10
+                    )
+                    structured = extract_postings(raw_text, target_url)
+                    if not detail_links and not structured:
+                        last_reason = "no_job_links_found"
+                        continue
+                    if detail_links:
+                        patterns = DEFAULT_DETAIL_HINTS
 
             org = candidate.get("organization") or (urlparse(target_url).hostname or "Discovered")
             country = candidate.get("country") or ""
@@ -433,19 +704,69 @@ class SourceFinder:
         raw_candidates: list[dict[str, str]] = []
         queries_run = 0
 
+        use_serper = self.serper_client is not None and self.serper_client.has_keys()
+        if use_serper:
+            kw_list = list(self.keywords) if self.keywords else ["PhD research", "engineer data"]
+            nordic_geo = "(Denmark OR Finland OR Norway OR Sweden)"
+            for kw in kw_list[:6]:
+                if len(raw_candidates) >= self.max_new_sources * 4:
+                    break
+                # 1. Official Nordic & EU university vacancy pages
+                queries_run += 1
+                raw_candidates.extend(
+                    self.search_serper(
+                        f'"{kw}" (PhD OR "open positions" OR vacancies) (site:.dk OR site:.fi OR site:.no OR site:.se)',
+                        country_name="Nordic",
+                        role_scope="PhD & Research",
+                        limit=8,
+                    )
+                )
+                # 2. Direct company ATS hiring pages (Nordic & EU)
+                queries_run += 1
+                raw_candidates.extend(
+                    self.search_serper(
+                        f'"{kw}" {nordic_geo} ({ATS_SEARCH_SITES})',
+                        country_name="Nordic/EU",
+                        role_scope="Industry",
+                        limit=8,
+                    )
+                )
+                # 3. Public LinkedIn job view pages (no login/CAPTCHA bypass)
+                queries_run += 1
+                raw_candidates.extend(
+                    self.search_serper(
+                        f'site:linkedin.com/jobs/view "{kw}" {nordic_geo}',
+                        country_name="Nordic/EU",
+                        role_scope="PhD & Industry",
+                        limit=6,
+                        allow_linkedin_jobs=True,
+                    )
+                )
+
         for country_name, country_code in self.countries:
             if len(raw_candidates) >= self.max_new_sources * 4:
                 break
             queries_run += 1
             raw_candidates.extend(self.search_ror_universities(country_name, country_code, limit=3))
-            for query, scope in (
-                (f"university in {country_name} phd vacancies", "PhD & Research"),
-                (f"startups in {country_name} careers jobs", "Industry"),
-            ):
-                queries_run += 1
-                raw_candidates.extend(
-                    self.search_duckduckgo(query, country_name=country_name, role_scope=scope, limit=4)
-                )
+            if use_serper:
+                kw_hint = f' "{self.keywords[0]}"' if self.keywords else ""
+                for query, scope in (
+                    (f"university {country_name}{kw_hint} (PhD vacancies OR open positions)", "PhD & Research"),
+                    (f"careers jobs {country_name}{kw_hint} ({ATS_SEARCH_SITES})", "Industry"),
+                ):
+                    queries_run += 1
+                    raw_candidates.extend(
+                        self.search_serper(query, country_name=country_name, role_scope=scope, limit=4)
+                    )
+            else:
+                for query, scope in (
+                    (f"university in {country_name} phd vacancies", "PhD & Research"),
+                    (f"startups in {country_name} careers jobs", "Industry"),
+                ):
+                    queries_run += 1
+                    raw_candidates.extend(
+                        self.search_duckduckgo(query, country_name=country_name, role_scope=scope, limit=4)
+                    )
 
         deduped_candidates: list[dict[str, str]] = []
         seen_cand: set[str] = set()

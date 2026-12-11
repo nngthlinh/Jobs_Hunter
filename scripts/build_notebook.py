@@ -305,10 +305,13 @@ Lần đầu mục tiêu 500 vị trí; các lần sau 200 vị trí mới. Đ�
 500 vị trí không đồng nghĩa 500 API calls; xử lý hồ sơ có thể cần nhiều calls hơn."""
 
     cell2_code = '''# Cell 2: Explicit FCC provider, approval, then synthetic live preflight
+import os
 from pathlib import Path
 from google.colab import drive, userdata
 from src.config import load_config
 from src.agents.fcc_runtime import prepare_fcc_pipeline, SUGGESTED_MODELS
+
+os.environ["TEAMSOCLO_TIMEOUT_SECONDS"] = "600"
 
 # Clear a previous pipeline before any setup operation can fail.
 pipeline = None
@@ -381,6 +384,23 @@ except ProfileConfirmationRequiredError as exc:
 
 RESUME_RUN_ID = ""
 AUTO_RESUME_LATEST = True
+
+# Tùy chọn: điền danh sách keyword để SourceFinder tìm trực tiếp web đại học, công ty (ATS) & LinkedIn qua Serper.dev
+# (Hoặc lưu tại output/search_keywords.json). Gắn SERPER_API_KEY (và tùy chọn SERPER_API_KEY_2) trong Colab Secrets.
+SEARCH_KEYWORDS = []  # Ví dụ: ["Urban Energy", "District Heating", "Smart Cities", "GIS Python"]
+
+def _read_serper_keys():
+    keys = []
+    for name in ("SERPER_API_KEY", "SERPER_API_KEY_2"):
+        try:
+            val = userdata.get(name) if "userdata" in globals() and userdata is not None else ""
+        except Exception:
+            val = ""
+        if val and str(val).strip():
+            keys.append(str(val).strip())
+    return keys
+
+pipeline.configure_search(keywords=SEARCH_KEYWORDS, serper_keys_provider=_read_serper_keys)
 
 resume_id = RESUME_RUN_ID.strip() or None
 if resume_id is None and AUTO_RESUME_LATEST:
